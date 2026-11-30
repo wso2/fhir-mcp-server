@@ -32,6 +32,7 @@
     - [Environment Variables](#environment-variables)
     - [Authorization](#authorization)
   - [Tools](#tools)
+  - [Developer Guide](#developer-guide)
   - [Development \& Testing](#development--testing)
     - [Installing Development Dependencies](#installing-development-dependencies)
     - [Running Tests](#running-tests)
@@ -572,6 +573,184 @@ The first tool call answers with the consent link. VS Code and Claude Desktop si
     - `operation`: The name of a custom FHIR operation or extended query defined for the resource (e.g., "$expand").
 
 - `get_user`: Retrieves the currently authenticated user's FHIR resource (for example the linked `Patient` resource) and returns a concise profile containing available demographic fields such as `id`, `name`, and `birthDate`.
+
+## Developer Guide
+
+This guide takes you from a fresh clone to an agent reading Epic sandbox data through the MCP server, then through the automated tests. It uses ThunderID as the identity provider (IdP); any IdP that issues JWT access tokens for a resource works the same way.
+
+What you will run:
+
+```text
+Agent (MCP client) ──client credentials──▶ ThunderID (IdP, :8090)
+      │  Bearer agent token (aud = /mcp)
+      ▼
+FHIR MCP server (:8000) ──user's Epic token──▶ Epic FHIR API
+      ▲
+User's browser: consent page on the MCP server, then sign-in at Epic (once per agent)
+```
+
+### 1. Prerequisites
+
+- Python 3.12 or later and [uv](https://github.com/astral-sh/uv)
+- Git
+- [ThunderID](https://github.com/thunder-id/thunderid) running locally at `https://localhost:8090` (only for steps 4 onwards)
+- An [Epic on FHIR](https://fhir.epic.com/) developer account (only for steps 5 onwards)
+- Node.js, to run the [MCP Inspector](#mcp-inspector) (optional)
+
+### 2. Get the code and install
+
+```bash
+git clone https://github.com/wso2/fhir-mcp-server.git
+cd fhir-mcp-server
+uv sync --extra test
+cp .env.example .env
+```
+
+`uv sync --extra test` creates `.venv` with the server and the test dependencies. Prefix commands with `uv run`, or activate `.venv` first.
+
+### 3. Smoke test without sign-in
+
+Check that the server runs before adding an IdP. In `.env`, point it at the public HAPI server and turn authorization off:
+
+```env
+FHIR_MCP_AUTH_MODE="disabled"
+FHIR_SERVER_BASE_URL="https://hapi.fhir.org/baseR4"
+FHIR_SERVER_CLIENT_ID=""
+```
+
+```bash
+uv run fhir-mcp-server --log-level DEBUG
+```
+
+Open the MCP Inspector (`npx -y @modelcontextprotocol/inspector`), connect with transport **Streamable HTTP** and URL `http://localhost:8000/mcp`, and call `get_capabilities` with `{"type": "Patient"}`, then `search` with `{"type": "Patient", "searchParam": {"family": "Smith"}}`.
+
+Anyone who can reach the server can call every tool in this mode, so use it only on your own machine.
+
+### 4. Set up the identity provider (ThunderID)
+
+In the ThunderID console:
+
+1. **Resource server for the MCP server.** Identifier `http://localhost:8000/mcp` (this must equal `FHIR_MCP_RESOURCE_URL`). Add three permissions: `fhir_read`, `fhir_write` and `fhir_delete`. They must match `FHIR_MCP_READ_SCOPE`, `FHIR_MCP_WRITE_SCOPE` and `FHIR_MCP_DELETE_SCOPE`.
+2. **Role.** Create a role that grants the permissions your agents may use, for example `fhir_read` and `fhir_write`.
+3. **Agent.** Register the agent as an Agent with the client credentials grant and a client secret (or a private key JWT), and assign it the role. Note its client ID and secret.
+4. **Certificate.** A local ThunderID uses a self-signed certificate at `<ThunderID>/server/config/certs/server.cert`. The MCP server and the agent both need its path.
+
+The agent's token names only the agent. The scopes it receives cap which tools a user can later allow it.
+
+### 5. Register the Epic app
+
+On [fhir.epic.com](https://fhir.epic.com/), create a patient-facing R4 app:
+
+- **Redirect URI:** `http://localhost:8000/connect/fhir/callback`
+- **Incoming APIs:** the FHIR APIs your tools need, for example Patient.Read, Patient.Search, Condition.Read, Condition.Search, Observation.Read and Observation.Search (R4)
+- **Refresh tokens:** enabled
+- **Confidential client:** with a sandbox secret (**Generate Secret**, then **Store Hash**, then save)
+- **Can Register Dynamic Clients:** off
+
+A new Epic app can take a while before the sandbox accepts it. To sign in, use one of the sandbox test patients listed in Epic's documentation.
+
+### 6. Configure the server
+
+Set these in `.env`. Keep secrets out of version control: `.env` is git-ignored.
+
+```env
+FHIR_MCP_AUTH_MODE="resource_server"
+FHIR_MCP_IDP_ISSUER="https://localhost:8090"
+FHIR_MCP_IDP_CA_CERT="<ThunderID>/server/config/certs/server.cert"
+FHIR_MCP_RESOURCE_URL="http://localhost:8000/mcp"
+FHIR_MCP_READ_SCOPE="fhir_read"
+FHIR_MCP_WRITE_SCOPE="fhir_write"
+FHIR_MCP_DELETE_SCOPE="fhir_delete"
+
+FHIR_SERVER_BASE_URL="https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4"
+FHIR_SERVER_CLIENT_ID="<Epic client ID>"
+FHIR_SERVER_CLIENT_SECRET="<Epic client secret>"
+FHIR_SERVER_SCOPES="openid fhirUser offline_access patient/Patient.read patient/Condition.read patient/Observation.read"
+```
+
+The server checks these at startup and refuses to start with a clear message if one is missing or inconsistent (for example `FHIR_SERVER_CLIENT_ID` without `resource_server`, or scopes without `openid`).
+
+### 7. Run the server and check discovery
+
+```bash
+uv run fhir-mcp-server --log-level DEBUG
+```
+
+In another terminal, check that the server asks for a token and names your IdP:
+
+```bash
+curl -i -X POST http://localhost:8000/mcp -H "Content-Type: application/json" -d "{}"
+```
+
+Expect `401 Unauthorized` with `WWW-Authenticate: Bearer ... resource_metadata="http://localhost:8000/.well-known/oauth-protected-resource/mcp", scope="fhir_read fhir_write fhir_delete"`.
+
+```bash
+curl http://localhost:8000/.well-known/oauth-protected-resource/mcp
+```
+
+Expect `"authorization_servers": ["https://localhost:8090"]`.
+
+### 8. Connect an agent and link it
+
+Create `~/.fhir-agent/agent.json` from [agent.example.json](examples/agents/agent.example.json), with the agent's client ID and secret from step 4 and `"ca_cert"` set to the ThunderID certificate. Keep this file outside any repository.
+
+Run the example agent:
+
+```bash
+uv run python examples/agents/fhir_agent.py search '{"type": "Patient", "searchParam": {"_id": "<patient id>"}}'
+```
+
+1. The agent gets its token from ThunderID and calls the tool.
+2. Because no user has linked this agent yet, the server answers with a link, which the agent prints.
+3. Open the link in a browser. The consent page lists the tools the agent's scopes allow. Choose the ones it may use.
+4. Sign in at Epic as a sandbox patient and approve the app.
+5. Back in the terminal, press Enter. The agent retries the call and prints the result.
+
+Later calls use the linked session without the browser. For an interactive session, run the agent without arguments and type calls such as `read {"type": "Patient", "id": "<patient id>"}`.
+
+To use Claude Code as the agent instead, add the server with the [token helper](examples/agents/token_helper.py) as shown in [Connecting an agent](#connecting-an-agent).
+
+### 9. Try the authorization rules
+
+| Try this | Expected |
+|---|---|
+| Call a tool without a token (step 7) | `401` with `resource_metadata` and `scope` |
+| Call `delete` with an agent whose role lacks `fhir_delete` | `403` with `error="insufficient_scope", scope="fhir_delete"` |
+| Call a tool the user did not allow on the consent page | The consent link again; allow the tool and sign in again with the same Epic account |
+| Change a linked agent's tools, then sign in at Epic with a different account | Refused: changing tools needs the same account, as each agent acts for one user |
+| Open the consent link's Epic sign-in in another browser | `403`: the sign-in is tied to the browser that opened the link |
+| Read another patient's record | An `OperationOutcome` with `code="forbidden"` from Epic |
+| Open `http://localhost:8000/connect/agents` and revoke the agent | The next call answers with the consent link |
+| Restart the server | Sessions are kept in memory, so the next call answers with the consent link |
+
+### 10. Run the automated tests
+
+| Suite | Command | Needs |
+|---|---|---|
+| Unit | `uv run pytest tests/unit` | Nothing |
+| Integration | `uv run pytest tests/integration` | Nothing: the server runs over HTTP against local stubs of the IdP, Epic's sign-in and a FHIR server |
+| End to end | `uv run pytest tests/e2e` | Internet access: runs against the public HAPI server |
+| Everything, with coverage | `uv run python run_tests.py` | Internet access, for the end-to-end tests |
+
+The integration suite covers the MCP login (401, metadata, audience, scopes), agent linking (consent, browser binding, one agent one user, revoke, refresh and retry), both protocol versions, and every tool's request and schema. After an intended change to a tool's schema, update the snapshot:
+
+```bash
+UPDATE_TOOL_SNAPSHOT=1 uv run pytest tests/integration/test_tool_schemas.py
+```
+
+See [tests/README.md](tests/README.md) for the layout of the test suite.
+
+### Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| Server log: `IdP metadata issuer ... does not match FHIR_MCP_IDP_ISSUER` | `FHIR_MCP_IDP_ISSUER` must equal the IdP's issuer exactly, including scheme and port |
+| `SSL: CERTIFICATE_VERIFY_FAILED` when the server or agent calls ThunderID | Set `FHIR_MCP_IDP_CA_CERT` (server) and `ca_cert` in `agent.json` (agent) to ThunderID's certificate |
+| Every call gets `401`, and the log says the audience is wrong | The token was not issued for `FHIR_MCP_RESOURCE_URL`. Check the resource server's identifier at the IdP and the agent's `resource` |
+| `403 insufficient_scope` on every tool | The scope names at the IdP differ from `FHIR_MCP_*_SCOPE`, or the agent's role lacks them |
+| Epic shows an error about the redirect URI | The Epic app's redirect URI must be exactly `<server URL>/connect/fhir/callback` |
+| Users must link again after an hour | Refresh tokens are off in the Epic app, or `offline_access` is missing from `FHIR_SERVER_SCOPES` |
+| `OperationOutcome` with `code="forbidden"` | Epic refused the request: the app lacks that API, or the data belongs to another patient |
 
 ## Development & Testing
 
