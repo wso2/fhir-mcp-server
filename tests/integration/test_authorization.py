@@ -78,7 +78,8 @@ def test_request_without_token_gets_401_challenge(serve_with_idp, fhir_stub) -> 
     challenge = headers["www-authenticate"]
     assert challenge.startswith("Bearer ")
     assert f'resource_metadata="{metadata_url(url)}"' in challenge
-    assert 'scope="fhir-read fhir-write fhir-delete"' in challenge
+    # Least privilege: only the read scope at first; write and delete come by step-up (403).
+    assert 'scope="fhir-read"' in challenge
     assert fhir_stub.requests == []
 
 

@@ -23,13 +23,17 @@ with a URL-mode elicitation pointing at `/connect/fhir`. In the browser:
 
 1. `/connect/fhir` checks the one-time ticket and shows the consent page: the
    user chooses which tools this agent may use. Only tools the agent's token is
-   allowed (its scopes) can be chosen.
-2. Submitting the page redirects to the FHIR server's login (authorization code
+   allowed (its scopes) can be chosen. When nothing says who must sign in (a client
+   credentials token without fhirUser, not yet linked), the page warns that whoever
+   controls the agent gets the user's FHIR access: that first link is trust on first
+   use, an accepted risk documented in the README.
+2. Submitting the page (which must carry the page's CSRF token, matched against a
+   SameSite=Strict cookie, and not come from another site) redirects to the FHIR server's login (authorization code
    with PKCE and `aud`), setting a short-lived HttpOnly cookie that ties the FHIR
    sign-in to that browser.
 3. `/connect/fhir/callback` requires that cookie, so a FHIR login URL handed to
    someone else is refused (plain 403). It exchanges the code and reads who
-   signed in (ID token fhirUser, or the SMART patient context). It then keeps the
+   signed in (the ID token's fhirUser; never the SMART patient context). It then keeps the
    user's FHIR tokens and the chosen tools in the agent's session. They never
    reach the agent.
 
@@ -50,7 +54,8 @@ import time
 from base64 import urlsafe_b64encode
 from hashlib import sha256
 from typing import Any, Dict, Iterable, List
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+from weakref import WeakValueDictionary
 
 import anyio
 import httpx2
@@ -59,9 +64,10 @@ import jwt
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-from fhir_mcp_server.agent_sessions import AgentSessions
+from fhir_mcp_server.agent_sessions import AgentSessions, StoreFullError
 from fhir_mcp_server.auth.scopes import tool_scopes
 from fhir_mcp_server.backend_auth import client_secret_basic, fhir_tls
+from fhir_mcp_server.memory_store import MemoryStore
 from fhir_mcp_server.oauth.types import ServerConfigs
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -77,6 +83,10 @@ MANAGE_SECONDS = 600  # how long the agents page stays usable after signing in
 REFRESH_MARGIN_SECONDS = 60
 DEFAULT_EXPIRES_IN_SECONDS = 300
 REFRESH_TOKEN_KEEP_SECONDS = 24 * 3600  # how long a session is kept when a refresh token exists
+MAX_PENDING_SIGN_INS = 10_000  # FHIR sign-ins started but not finished, across all users
+SIGN_IN_RATE_LIMIT = 20  # FHIR sign-ins one client address may start per window
+SIGN_IN_RATE_WINDOW_SECONDS = 60
+MAX_RATE_LIMITED_ADDRESSES = 10_000  # client addresses tracked per window
 
 # The tools a user chooses for an agent, with what each lets the agent do.
 # get_capabilities only reads the FHIR server's public metadata, so it is always allowed.
@@ -148,8 +158,15 @@ class FhirConnect:
     def __init__(self, configs: ServerConfigs) -> None:
         self._configs = configs
         self._fhir_endpoints: Dict[str, str] | None = None
-        self._refresh_lock = anyio.Lock()
+        # One lock per session, so a slow FHIR token endpoint delays only the agent whose
+        # token it is refreshing. Weak values: a lock goes away once no call holds it.
+        self._refresh_locks: "WeakValueDictionary[str, anyio.Lock]" = WeakValueDictionary()
         self._sessions = AgentSessions()
+        # Sign-ins in progress, kept apart and capped: /connect/agents needs no login, so
+        # a flood of visits must not grow memory without bound or crowd out sessions.
+        self._sign_ins = AgentSessions(max_items=MAX_PENDING_SIGN_INS)
+        # Sign-ins started per client address in the current window.
+        self._sign_in_rate = MemoryStore(max_items=MAX_RATE_LIMITED_ADDRESSES)
 
     # Used by the tools. A session belongs to one agent: the MCP client (`client_id`) and
     # subject (`sub`) of its validated access token. A client credentials token names
@@ -217,7 +234,10 @@ class FhirConnect:
                 return record["access_token"]  # no refresh token: use it until it expires
             await self._end_session(client_id, sub, record)
             return None
-        async with self._refresh_lock:
+        lock = self._refresh_locks.get(key)
+        if lock is None:
+            lock = self._refresh_locks[key] = anyio.Lock()
+        async with lock:
             record = await self._sessions.get(key)  # another call may have refreshed it
             if record and record["refresh_at"] > time.time():
                 return record["access_token"]
@@ -276,6 +296,9 @@ class FhirConnect:
                 "Your administrator has not allowed this agent any FHIR access.",
             )
         current = await self.session(owner["sub"], owner["client"])
+        # Unbound: neither an existing link nor the MCP token's fhirUser says who must sign
+        # in, so whoever completes the FHIR sign-in becomes the agent's user.
+        unbound = not current and not _resource_ref(owner.get("fhir_user"))
         checked = set(current.get("tools", []) if current else []) | {owner.get("tool")}
         rows = "".join(
             "<label style='display:block;margin:.4em 0'>"
@@ -289,22 +312,58 @@ class FhirConnect:
             if current
             else ""
         )
+        warning = (
+            "<div role='alert' style='border:2px solid #b00020;background:#fdecea;padding:.6em 1em;margin:1em 0'>"
+            "<p style='margin:.3em 0'><b>Only continue if you set up this agent yourself, or you trust "
+            "whoever did.</b></p>"
+            "<p style='margin:.3em 0'>Whoever controls this agent will be able to use your FHIR account "
+            "with the tools you allow below. If someone sent you this link, or you did not just ask "
+            "this agent to use your health records, close this page.</p>"
+            f"<p style='margin:.3em 0'>Agent: <code>{html.escape(owner['client'])}</code><br>"
+            f"Registered at: <code>{html.escape(self._configs.mcp_idp_issuer)}</code></p>"
+            "</div>"
+            if unbound
+            else ""
+        )
+        csrf = secrets.token_urlsafe(32)
         inner = (
             f"<p>The agent <code>{html.escape(owner['client'])}</code> wants to use this FHIR server "
             "on your behalf. Choose what it may do, then sign in to the FHIR server.</p>"
+            f"{warning}"
             f"{relink}"
             f"<form method='post' action='{html.escape(CONNECT_PATH)}'>"
             f"<input type='hidden' name='ticket' value='{html.escape(ticket)}'>"
+            f"<input type='hidden' name='csrf' value='{html.escape(csrf)}'>"
             f"<fieldset style='border:1px solid #ccc;padding:.5em 1em'><legend>Allowed tools</legend>{rows}</fieldset>"
             "<p style='color:#555'>It can always read the server's capabilities (no health data).</p>"
             "<button type='submit'>Allow and sign in</button></form>"
             "<p style='color:#555'>Not expecting this? Close the page; nothing is shared.</p>"
         )
-        return _html(200, "Allow this agent?", inner)
+        response = _html(200, "Allow this agent?", inner)
+        # Double-submit token: the form must come from this page, not from another site
+        # that auto-submits the ticket in the user's browser (CSRF), skipping the consent page.
+        response.set_cookie(
+            self._csrf_cookie_name(),
+            csrf,
+            max_age=TICKET_SECONDS,
+            path="/",
+            secure=self._csrf_cookie_name().startswith("__Host-"),
+            httponly=True,
+            samesite="strict",  # never sent on a POST from another site
+        )
+        return response
 
     async def consent_submit(self, request: Request) -> Response:
         """Step 2: keep the chosen tools with the sign-in and redirect to the FHIR server."""
+        if not self._same_origin(request):
+            logger.warning("Consent form refused: submitted from another site.")
+            return _forbidden()
         form = await request.form()
+        cookie = request.cookies.get(self._csrf_cookie_name(), "")
+        if not cookie or not secrets.compare_digest(cookie, str(form.get("csrf", ""))):
+            # Checked before the ticket is used, so a forged submit cannot spend the real link.
+            logger.warning("Consent form refused: missing or mismatched CSRF token.")
+            return _forbidden()
         ticket = str(form.get("ticket", ""))
         owner = await self._sessions.get(f"ticket:{ticket}")
         if not owner:
@@ -313,6 +372,8 @@ class FhirConnect:
         chosen = [tool for tool in available if tool in {str(t) for t in form.getlist("tools")}]
         if not chosen:
             return _page(400, "No tools chosen", "Go back and choose at least one tool, or close the page.")
+        if refused := self._sign_in_refused(request):
+            return refused  # before the ticket is used, so the user can try the link again
         if not await self._sessions.pop(f"ticket:{ticket}"):
             return _page(400, "This link has expired", "Ask the agent to run the tool again to get a new link.")
         await self._sessions.delete(f"link:{owner['client']}:{owner['sub']}")
@@ -320,7 +381,7 @@ class FhirConnect:
         # named by the MCP token's fhirUser; a new agent's first sign-in names its user.
         current = await self.session(owner["sub"], owner["client"])
         expect = (current or {}).get("identity") or _resource_ref(owner.get("fhir_user"))
-        return await self._redirect_to_fhir(
+        response = await self._redirect_to_fhir(
             {
                 "purpose": "link",
                 "sub": owner["sub"],
@@ -329,15 +390,20 @@ class FhirConnect:
                 "tools": chosen,
             }
         )
+        response.delete_cookie(self._csrf_cookie_name(), path="/")
+        return response
 
     async def agents_sign_in(self, request: Request) -> Response:
-        """The agents page starts with a FHIR sign-in, which says whose agents to show."""
+        """The agents page starts with a FHIR sign-in, which says whose agents to show.
+        Anyone can open it, so each visit is rate limited and the pending sign-ins capped."""
+        if refused := self._sign_in_refused(request):
+            return refused
         return await self._redirect_to_fhir({"purpose": "manage"})
 
     async def fhir_callback(self, request: Request) -> Response:
         """Step 3: the FHIR server's answer."""
         params = request.query_params
-        pending = await self._sessions.pop(f"fhir:{params.get('state', '')}")
+        pending = await self._sign_ins.pop(f"fhir:{params.get('state', '')}")
         if not pending:
             return _page(400, "Sign-in expired", "Start again from the link.")
         if not secrets.compare_digest(request.cookies.get(self._cookie_name(), ""), pending["browser"]):
@@ -458,9 +524,12 @@ class FhirConnect:
         # Ties the FHIR sign-in to this browser. Without it, the FHIR login URL below could
         # be handed to someone else, whose FHIR account would then be attached to the agent.
         browser = secrets.token_urlsafe(32)
-        await self._sessions.put(
-            f"fhir:{state}", {**pending, "verifier": verifier, "browser": browser}, SIGN_IN_SECONDS
-        )
+        try:
+            await self._sign_ins.put(
+                f"fhir:{state}", {**pending, "verifier": verifier, "browser": browser}, SIGN_IN_SECONDS
+            )
+        except StoreFullError:
+            return self._busy()
         query = {
             "response_type": "code",
             "client_id": self._configs.server_client_id,
@@ -485,28 +554,71 @@ class FhirConnect:
 
     def _fhir_identity(self, tokens: Dict[str, Any]) -> str | None:
         """Who signed in at the FHIR server, as `Type/id`: the fhirUser claim of its ID
-        token, or else the SMART `patient` context. The ID token comes straight from the
-        token endpoint over TLS, so its signature need not be checked again (OpenID Connect
-        Core 3.1.3.7); its audience must still be this client."""
+        token, or None. The SMART `patient` context is deliberately not used: it names the
+        patient selected for the session (a practitioner's chosen patient, or a parent's
+        child), not the person who signed in. The ID token comes straight from the token
+        endpoint over TLS, so its signature need not be checked again (OpenID Connect Core
+        3.1.3.7); its audience must still be this client."""
         id_token = tokens.get("id_token")
-        if id_token:
-            try:
-                claims = jwt.decode(id_token, options={"verify_signature": False})
-            except jwt.PyJWTError:
-                return None
-            audience = claims.get("aud")
-            audiences = audience if isinstance(audience, list) else [audience]
-            if self._configs.server_client_id not in audiences:
-                return None
-            if ref := _resource_ref(claims.get("fhirUser")):
-                return ref
-        patient = tokens.get("patient")
-        return f"Patient/{patient}" if patient else None
+        if not id_token:
+            return None
+        try:
+            claims = jwt.decode(id_token, options={"verify_signature": False})
+        except jwt.PyJWTError:
+            return None
+        audience = claims.get("aud")
+        audiences = audience if isinstance(audience, list) else [audience]
+        if self._configs.server_client_id not in audiences:
+            return None
+        return _resource_ref(claims.get("fhirUser"))
 
     def _cookie_name(self) -> str:
         """`__Host-` (Secure, whole host) over HTTPS; a plain name on http://localhost."""
         secure = self._configs.effective_server_url.lower().startswith("https://")
         return f"{'__Host-' if secure else ''}fhir_connect"
+
+    def _sign_in_refused(self, request: Request) -> Response | None:
+        """A 429 when this client address started too many sign-ins in the current
+        window, a 503 when too many sign-ins are pending; None to go ahead."""
+        if len(self._sign_ins) >= MAX_PENDING_SIGN_INS:
+            return self._busy()
+        address = request.client.host if request.client else "unknown"
+        window = int(time.time() // SIGN_IN_RATE_WINDOW_SECONDS)
+        key = f"{address}:{window}"
+        count = (self._sign_in_rate.get(key) or 0) + 1
+        try:
+            self._sign_in_rate.put(key, count, SIGN_IN_RATE_WINDOW_SECONDS)
+        except StoreFullError:
+            return self._busy()
+        if count > SIGN_IN_RATE_LIMIT:
+            logger.warning("Too many sign-ins started from one address; refusing for now.")
+            response = _page(429, "Too many attempts", "Wait a minute, then try again.")
+            response.headers["Retry-After"] = str(SIGN_IN_RATE_WINDOW_SECONDS)
+            return response
+        return None
+
+    @staticmethod
+    def _busy() -> Response:
+        logger.warning("Too many FHIR sign-ins in progress; refusing new ones for now.")
+        response = _page(503, "Too busy", "Too many sign-ins are in progress. Try again in a few minutes.")
+        response.headers["Retry-After"] = str(SIGN_IN_RATE_WINDOW_SECONDS)
+        return response
+
+    def _csrf_cookie_name(self) -> str:
+        secure = self._configs.effective_server_url.lower().startswith("https://")
+        return f"{'__Host-' if secure else ''}fhir_consent"
+
+    def _same_origin(self, request: Request) -> bool:
+        """False when the browser says the request came from another site. Browsers that
+        send neither Sec-Fetch-Site nor Origin are left to the CSRF token."""
+        site = request.headers.get("sec-fetch-site")
+        if site is not None:
+            return site == "same-origin"
+        origin = request.headers.get("origin")
+        if origin is None:
+            return True
+        own = urlsplit(self._configs.effective_server_url)
+        return origin.rstrip("/").lower() == f"{own.scheme}://{own.netloc}".lower()
 
     def _url(self, path: str) -> str:
         return f"{self._configs.effective_server_url.rstrip('/')}{path}"

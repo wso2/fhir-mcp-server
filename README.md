@@ -467,17 +467,21 @@ The MCP server is an OAuth 2.1 resource server. Tokens are issued by your identi
 **FHIR Server Configuration (MCP Server ↔ FHIR Server):**
 - `FHIR_SERVER_BASE_URL`: The base URL of the FHIR server (e.g., `https://hapi.fhir.org/baseR4`). This is used to generate tool URIs and to route FHIR requests.
 - `FHIR_SERVER_CLIENT_ID` / `FHIR_SERVER_CLIENT_SECRET`: The FHIR server's user-facing app (for example an Epic app) that users sign in with when they link an agent. Leave the client ID empty for a FHIR server that needs no credential. Leave the secret empty for a public app. See [Linking agents](#linking-agents).
-- `FHIR_SERVER_SCOPES`: Scopes requested at the FHIR server sign-in; must include `openid fhirUser`.
+- `FHIR_SERVER_SCOPES`: Scopes requested at the FHIR server sign-in; must include `openid fhirUser` (checked at startup). The server identifies who signed in only from the ID token's `fhirUser` claim, never from the SMART `patient` context, which names the selected patient rather than the person signing in; a sign-in without `fhirUser` is refused.
 - `FHIR_SERVER_AUTHORIZE_URL` / `FHIR_SERVER_TOKEN_URL`: Override the endpoints from `<FHIR_SERVER_BASE_URL>/.well-known/smart-configuration`.
 - `FHIR_SERVER_CA_CERT`: Extra CA certificate for the FHIR server and its token endpoints.
 
 For local development without any sign-in, set `FHIR_MCP_AUTH_MODE=disabled` and leave `FHIR_SERVER_CLIENT_ID` empty.
 
+**Upgrading from earlier versions:** `FHIR_SERVER_ACCESS_TOKEN` and `FHIR_SERVER_DISABLE_AUTHORIZATION` were removed. The server refuses to start while either is set (in the environment or `.env`), so it never silently sends FHIR requests without the credential you configured.
+- Instead of `FHIR_SERVER_ACCESS_TOKEN`: set `FHIR_SERVER_CLIENT_ID` (with `FHIR_SERVER_CLIENT_SECRET` and `FHIR_SERVER_SCOPES`) so each user signs in at the FHIR server for the agent they link, or leave `FHIR_SERVER_CLIENT_ID` unset for a FHIR server that needs no credential.
+- Instead of `FHIR_SERVER_DISABLE_AUTHORIZATION=true`: set `FHIR_MCP_AUTH_MODE=disabled` (local development only).
+
 ### Authorization
 
 The server follows the [MCP 2026-07-28 authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization):
 
-1. A client calls `/mcp` without a token and receives `401` with a `WWW-Authenticate` header pointing to `/.well-known/oauth-protected-resource/mcp`.
+1. A client calls `/mcp` without a token and receives `401` with a `WWW-Authenticate` header pointing to `/.well-known/oauth-protected-resource/mcp`. The challenge asks only for the read scope (least privilege); the metadata's `scopes_supported` lists the write and delete scopes too.
 2. That metadata names your IdP. The client signs the user in there (authorization code with PKCE) and asks for a token for the MCP endpoint.
 3. The client calls `/mcp` with `Authorization: Bearer <token>`. The server checks the signature, the issuer, the audience, the expiry and the tool's scope.
 4. A token without a tool's scope gets `403` with `error="insufficient_scope"` and the scope it needs, so the client can ask the user for more access.
@@ -499,7 +503,14 @@ The user the agent acts for links it once:
 3. The user signs in at the FHIR server (for example Epic) and accepts its consent screen.
 4. The server keeps the user's FHIR tokens and the chosen tools in the agent's session. They never reach the agent. Later calls use them, refreshing the FHIR token when needed.
 
-Each agent acts for one user. A tool the user did not allow gets the link again, so the user can add it. Changing the tools needs the same FHIR account to sign in again, so neither the agent nor anyone else can widen its access or attach another account. A short-lived cookie ties the FHIR sign-in to the browser that opened the link. If the MCP token does carry a `fhirUser` claim (a user's own token), the FHIR sign-in must name the same person.
+Each agent acts for one user. A tool the user did not allow gets the link again, so the user can add it. Changing the tools needs the same FHIR account to sign in again, so neither the agent nor anyone else can widen its access or attach another account. A short-lived cookie ties the FHIR sign-in to the browser that opened the link, and the consent form only accepts submissions from the consent page itself (a CSRF token in a `SameSite=Strict` cookie, plus an `Origin` / `Sec-Fetch-Site` check). If the MCP token does carry a `fhirUser` claim (a user's own token), the FHIR sign-in must name the same person.
+
+> [!WARNING]
+> **The first link of a client credentials agent is trust on first use.** Its token names only the agent, so the server cannot tell who the agent's user should be: whoever opens the link and completes the FHIR sign-in becomes that user. Someone who controls an agent could send its link to another person, and if that person signs in, the agent can then read their records. The consent page warns about this for unlinked agents, showing the agent's client ID and the IdP it is registered at, but cannot prevent it.
+>
+> - **Register one agent per person.** Each IdP client registration must belong to a single human who keeps its credentials. Never share one registration across users (for example a hosted chatbot or a team agent): everyone using it would act as whoever linked it first and could read that person's records.
+> - **Only open a link your own agent just gave you.** Close a consent link someone sent you.
+> - **To remove the risk**, give the agent's token a `fhirUser` claim at the IdP (the user it is for, for example `Patient/123`). The FHIR sign-in must then match it, so a link opened by anyone else is refused.
 
 Users see and revoke their linked agents at `<server URL>/connect/agents`, after signing in at the FHIR server.
 

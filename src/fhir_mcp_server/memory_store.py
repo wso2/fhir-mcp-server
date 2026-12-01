@@ -20,18 +20,35 @@ Used behind the agent session map (fhir_mcp_server.agent_sessions).
 Everything is lost on restart, and replicas do not share it.
 """
 
+import heapq
 import time
 
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
+
+
+class StoreFullError(RuntimeError):
+    """The store holds `max_items` live entries and cannot take a new key."""
 
 
 class MemoryStore:
-    def __init__(self) -> None:
+    """Expired entries are dropped in expiry order from a heap, so each put costs
+    O(log n) plus the entries that have actually expired, not a scan of the store.
+    With `max_items`, a put of a new key is refused once that many entries are live."""
+
+    def __init__(self, max_items: int | None = None) -> None:
         self._items: Dict[str, Tuple[float, Any]] = {}
+        self._expiries: List[Tuple[float, str]] = []  # (expires_at, key), may hold stale pairs
+        self._max_items = max_items
 
     def put(self, key: str, value: Any, ttl_seconds: float) -> None:
         self._purge()
-        self._items[key] = (time.time() + ttl_seconds, value)
+        if self._max_items is not None and key not in self._items and len(self._items) >= self._max_items:
+            raise StoreFullError(f"the store already holds {self._max_items} entries")
+        expires_at = time.time() + ttl_seconds
+        self._items[key] = (expires_at, value)
+        heapq.heappush(self._expiries, (expires_at, key))
+        if len(self._expiries) > 2 * len(self._items) + 64:
+            self._compact()  # replaced and deleted keys left stale pairs behind
 
     def get(self, key: str) -> Any | None:
         item = self._items.get(key)
@@ -52,8 +69,17 @@ class MemoryStore:
     def delete(self, key: str) -> None:
         self._items.pop(key, None)
 
+    def __len__(self) -> int:
+        return len(self._items)
+
     def _purge(self) -> None:
         now = time.time()
-        for key in [k for k, (expires_at, _) in self._items.items() if expires_at <= now]:
-            self._items.pop(key, None)
+        while self._expiries and self._expiries[0][0] <= now:
+            expires_at, key = heapq.heappop(self._expiries)
+            item = self._items.get(key)
+            if item is not None and item[0] == expires_at:  # not replaced since
+                del self._items[key]
 
+    def _compact(self) -> None:
+        self._expiries = [(expires_at, key) for key, (expires_at, _) in self._items.items()]
+        heapq.heapify(self._expiries)

@@ -90,6 +90,12 @@ def _form(page: str) -> tuple[str, List[str]]:
     return ticket.group(1), re.findall(r"name='tools' value='([^']+)'", page)
 
 
+def _csrf(page: str) -> str:
+    csrf = re.search(r"name='csrf' value='([^']+)'", page)
+    assert csrf, "the consent page carries a CSRF token"
+    return csrf.group(1)
+
+
 async def consent(browser: httpx2.AsyncClient, link: str, tools: List[str] | None = None) -> httpx2.Response:
     """Open the link, choose tools (all offered ones by default) and submit."""
     page = await browser.get(link)
@@ -98,7 +104,11 @@ async def consent(browser: httpx2.AsyncClient, link: str, tools: List[str] | Non
     ticket, offered = _form(page.text)
     origin = "{0.scheme}://{0.netloc}".format(urlsplit(link))
     chosen = offered if tools is None else tools
-    return await browser.post(f"{origin}{CONNECT_PATH}", data={"ticket": ticket, "tools": chosen})
+    return await browser.post(
+        f"{origin}{CONNECT_PATH}",
+        data={"ticket": ticket, "csrf": _csrf(page.text), "tools": chosen},
+        headers={"Origin": origin, "Sec-Fetch-Site": "same-origin"},
+    )
 
 
 async def open_in_browser(link: str, tools: List[str] | None = None) -> httpx2.Response:
@@ -147,7 +157,7 @@ async def test_first_call_asks_to_link_then_uses_the_users_fhir_token(
 async def test_agent_token_without_a_user_links_to_whoever_signs_in(serve_federated, idp_stub, smart_auth, fhir_stub):
     # A client credentials token names only the agent. The user who opens the link and
     # signs in at the FHIR server becomes the user the agent acts for.
-    smart_auth.fhir_user, smart_auth.patient = None, "123"  # a patient (MyChart) login
+    smart_auth.fhir_user, smart_auth.patient = "Patient/123", "123"  # a patient (MyChart) login
     callback = BrowserCallback()
     with serve_federated() as url:
         async with connect(url, MODERN, token=agent_token(idp_stub, url), elicitation_callback=callback) as session:
@@ -176,6 +186,106 @@ async def test_consent_page_offers_only_the_tools_the_token_allows(serve_federat
     _, wider_offered = _form(wider_page.text)
     assert wider_offered == ["search", "read", "get_user", "create", "update"]
     assert page.headers["x-frame-options"] == "DENY"
+
+
+async def test_unlinked_agent_without_fhir_user_shows_the_warning(serve_federated, idp_stub):
+    # A client credentials agent that is not yet linked is trust on first use: the page warns.
+    with serve_federated():
+        unbound = await server_module.fhir_connect.connect_link("agent-1", "agent-1", None, ["fhir-read"], "read")
+        bound = await server_module.fhir_connect.connect_link(
+            "user-1", "mcp-client", "Practitioner/practitioner-1", ["fhir-read"], "read"
+        )
+        async with httpx2.AsyncClient(timeout=30) as browser:
+            unbound_page = await browser.get(unbound)
+            bound_page = await browser.get(bound)
+
+    assert "role='alert'" in unbound_page.text
+    assert "Only continue if you set up this agent yourself" in unbound_page.text
+    assert "<code>agent-1</code>" in unbound_page.text
+    assert "role='alert'" not in bound_page.text, "a token naming its user needs no warning"
+
+
+async def _forged_post(link: str, **kwargs: Any) -> tuple[httpx2.Response, httpx2.Response]:
+    """Read the ticket from the page, submit the form as a forgery, then let the real
+    user finish. Returns (forged response, real user's response)."""
+    origin = "{0.scheme}://{0.netloc}".format(urlsplit(link))
+    async with httpx2.AsyncClient(timeout=30) as browser:
+        page = await browser.get(link)
+        ticket, _ = _form(page.text)
+        data = {"ticket": ticket, "tools": ["read"], **kwargs.pop("data", {})}
+        if kwargs.pop("with_csrf", False):
+            data["csrf"] = _csrf(page.text)
+        else:
+            browser.cookies.clear()  # another site's page has no access to the cookie
+        forged = await browser.post(f"{origin}{CONNECT_PATH}", data=data, **kwargs)
+    return forged, await open_in_browser(link)
+
+
+async def test_consent_post_without_the_csrf_cookie_is_refused(serve_federated, idp_stub, smart_auth):
+    # Another site auto-submits the form with the ticket in the victim's browser.
+    with serve_federated():
+        link = await server_module.fhir_connect.connect_link("agent-1", "agent-1", None, ["fhir-read"], "read")
+        forged, real = await _forged_post(link, data={"csrf": "guessed"})
+
+    assert forged.status_code == 403
+    assert real.status_code == 200, "the forged submit must not use up the real link"
+    assert len(smart_auth.authorize_requests) == 1, "only the real user reached the FHIR sign-in"
+
+
+async def test_consent_post_with_a_mismatched_csrf_token_is_refused(serve_federated, idp_stub, smart_auth):
+    with serve_federated():
+        link = await server_module.fhir_connect.connect_link("agent-1", "agent-1", None, ["fhir-read"], "read")
+        origin = "{0.scheme}://{0.netloc}".format(urlsplit(link))
+        async with httpx2.AsyncClient(timeout=30) as browser:
+            page = await browser.get(link)
+            ticket, _ = _form(page.text)
+            response = await browser.post(
+                f"{origin}{CONNECT_PATH}", data={"ticket": ticket, "csrf": "wrong", "tools": ["read"]}
+            )
+
+    assert response.status_code == 403
+    assert smart_auth.authorize_requests == []
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{"Sec-Fetch-Site": "cross-site"}, {"Origin": "https://attacker.example"}],
+    ids=["sec-fetch-site", "origin"],
+)
+async def test_consent_post_from_another_site_is_refused(serve_federated, idp_stub, smart_auth, headers):
+    with serve_federated():
+        link = await server_module.fhir_connect.connect_link("agent-1", "agent-1", None, ["fhir-read"], "read")
+        forged, real = await _forged_post(link, with_csrf=True, headers=headers)
+
+    assert forged.status_code == 403
+    assert real.status_code == 200
+    assert len(smart_auth.authorize_requests) == 1
+
+
+async def test_agents_page_sign_ins_are_rate_limited_per_address(serve_federated, smart_auth):
+    with serve_federated() as url, patch.object(fhir_connect_module, "SIGN_IN_RATE_LIMIT", 3):
+        origin = url.removesuffix("/mcp")
+        async with httpx2.AsyncClient(timeout=30) as browser:
+            statuses = [(await browser.get(f"{origin}{AGENTS_PATH}")).status_code for _ in range(5)]
+            limited = await browser.get(f"{origin}{AGENTS_PATH}")
+
+    assert statuses == [303, 303, 303, 429, 429]
+    assert limited.headers["retry-after"] == str(fhir_connect_module.SIGN_IN_RATE_WINDOW_SECONDS)
+
+
+async def test_pending_sign_ins_are_capped(serve_federated, idp_stub):
+    with serve_federated() as url:
+        origin = url.removesuffix("/mcp")
+        link = await server_module.fhir_connect.connect_link("agent-1", "agent-1", None, ["fhir-read"], "read")
+        with patch.object(fhir_connect_module, "MAX_PENDING_SIGN_INS", 2):
+            async with httpx2.AsyncClient(timeout=30) as browser:
+                statuses = [(await browser.get(f"{origin}{AGENTS_PATH}")).status_code for _ in range(3)]
+                consent_submit = await consent(browser, link)
+        page = await open_in_browser(link)  # the cap is back to normal
+
+    assert statuses == [303, 303, 503]
+    assert consent_submit.status_code == 503
+    assert page.status_code == 200, "a refused consent submit must leave the link usable"
 
 
 async def test_a_tool_the_user_did_not_allow_asks_again(serve_federated, idp_stub, fhir_stub):
@@ -294,6 +404,20 @@ async def test_legacy_client_that_declared_url_elicitation_gets_the_error(serve_
     elicitation = error.value.error.data["elicitations"][0]
     assert elicitation["mode"] == "url" and elicitation["elicitationId"]
     assert "/connect/fhir?ticket=" in elicitation["url"]
+
+
+async def test_token_without_sub_is_refused_up_front(serve_federated, idp_stub):
+    # Without `sub` the agent cannot be identified: fail closed with a clear message,
+    # not a generic error later when the FHIR request finds no credential.
+    with serve_federated():
+        token = server_module.AccessToken(token="t", client_id="mcp-client", scopes=["fhir-read"], subject=None)
+        ctx = SimpleNamespace(input_responses=None, client_capabilities=None, protocol_version="2026-07-28")
+        with patch.object(server_module, "get_access_token", lambda: token):
+            outcome = await server_module.check_tool_access("read", ctx)
+
+    issue = outcome["issue"][0]
+    assert issue["code"] == "forbidden"
+    assert issue["diagnostics"] == server_module.FHIR_NO_SUBJECT_MESSAGE
 
 
 class DecliningCallback:
@@ -465,14 +589,22 @@ async def test_fhir_user_check_links_when_the_fhir_sign_in_matches(
     assert [r.authorization for r in fhir_stub.requests] == ["Bearer ehr-user-token-1"]
 
 
-async def test_fhir_user_check_falls_back_to_the_patient_context(serve_fhir_user_check, idp_stub, smart_auth, fhir_stub):
-    smart_auth.fhir_user, smart_auth.patient = None, "123"  # no ID token fhirUser, only the patient context
-    with serve_fhir_user_check() as url:
-        token = idp_stub.token(url, "fhir-read", fhirUser="Patient/123")
-        async with connect(url, MODERN, token=token, elicitation_callback=BrowserCallback()) as session:
-            result = await session.call_tool("read", {"type": "Patient", "id": "123"})
+async def test_sign_in_without_fhir_user_is_refused_even_with_a_patient_context(
+    serve_federated, idp_stub, smart_auth, fhir_stub
+):
+    # The patient context names the selected patient (a practitioner's choice, a parent's
+    # child), not who signed in, so it must never identify the agent's user.
+    smart_auth.fhir_user, smart_auth.patient = None, "123"
+    callback = BrowserCallback()
+    with serve_federated() as url:
+        async with connect(url, MODERN, token=agent_token(idp_stub, url), elicitation_callback=callback) as session:
+            with pytest.raises(Exception):  # the link never completes
+                await session.call_tool("read", {"type": "Patient", "id": "123"})
+        assert await server_module.fhir_connect.session("agent-1", "agent-1") is None
 
-    assert result.text["id"] == "123"
+    assert callback.responses[0].status_code == 400
+    assert "did not say who signed in" in callback.responses[0].text
+    assert fhir_stub.requests == []
 
 
 async def test_fhir_user_check_refuses_a_different_person(serve_fhir_user_check, idp_stub, smart_auth, fhir_stub):
@@ -509,6 +641,10 @@ class TestConfiguration:
     def test_needs_openid_in_the_fhir_scopes(self):
         with pytest.raises(ConfigurationError, match="openid fhirUser"):
             self._configs(server_scopes="patient/Patient.read").validate_for_startup()
+
+    def test_needs_fhir_user_in_the_fhir_scopes(self):
+        with pytest.raises(ConfigurationError, match="missing: fhirUser"):
+            self._configs(server_scopes="openid patient/Patient.read").validate_for_startup()
 
     def test_without_a_fhir_client_id_there_is_no_sign_in(self):
         configs = self._configs(server_client_id="")

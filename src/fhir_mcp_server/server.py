@@ -144,6 +144,10 @@ FHIR_UNAUTHORIZED_MESSAGE = (
     "The FHIR server did not accept the user's credential (HTTP 401). "
     "The user may need to sign in again."
 )
+FHIR_NO_SUBJECT_MESSAGE = (
+    "The access token has no subject (`sub` claim), so the server cannot identify the agent "
+    "or the user it acts for. Ask your identity provider administrator to include `sub` in its tokens."
+)
 FHIR_FORBIDDEN_MESSAGE = (
     "The FHIR server refused this request (HTTP 403). The user's access to the FHIR server "
     "does not cover it, for example a scope the user was not granted or another patient's data."
@@ -214,8 +218,13 @@ async def check_tool_access(tool: str, ctx: Context) -> Dict[str, Any] | InputRe
     if not configs.fhir_sign_in:
         return None
     access_token: AccessToken | None = get_access_token()
-    if access_token is None or not access_token.subject:
-        return None
+    if access_token is None:
+        return None  # stdio: no MCP authorization, and FHIR sign-in needs it (see main)
+    if not access_token.subject:
+        # Fail closed: without `sub` the agent cannot be identified, so no session can be
+        # found or linked for it.
+        logger.warning("Refused a tool call: the MCP access token has no `sub` claim.")
+        return await get_operation_outcome(code="forbidden", diagnostics=FHIR_NO_SUBJECT_MESSAGE)
     sub, client_id = access_token.subject, access_token.client_id
     linked = await fhir_connect.user_token(sub, client_id) is not None
     if linked and await fhir_connect.allows(sub, client_id, tool):
@@ -312,8 +321,9 @@ def build_http_app(mcp: MCPServer) -> Starlette:
     app: Starlette = mcp.streamable_http_app(**http_transport_options("streamable-http"))
     if configs.mcp_auth_mode == "resource_server":
         # Ahead of the SDK's metadata route, which advertises only the scope every tool
-        # requires. Clients request what is advertised, and the IdP grants what the user's
-        # role allows, so users who may write get those scopes at their first sign-in.
+        # requires. scopes_supported lists every scope a tool can need, so clients can
+        # discover them; the 401 challenge below names only the read scope, which clients
+        # treat as authoritative for the first authorization (least privilege).
         app.router.routes[:0] = create_protected_resource_routes(
             resource_url=mcp.settings.auth.resource_server_url,
             authorization_servers=[mcp.settings.auth.issuer_url],
@@ -329,13 +339,12 @@ def build_http_app(mcp: MCPServer) -> Starlette:
                 ),
             )
         )
-        # Outermost, so the SDK's 401 challenge names the scopes to request.
+        # Outermost, so the SDK's 401 challenge names the scope to request first: read
+        # only. A write or delete tool called without its scope gets 403 insufficient_scope
+        # naming that scope (ToolScopeMiddleware), so the client steps up when it needs it.
         app.user_middleware.insert(
             0,
-            Middleware(
-                ScopeChallengeMiddleware,
-                scopes=" ".join(dict.fromkeys(tool_scopes(configs).values())),
-            ),
+            Middleware(ScopeChallengeMiddleware, scopes=configs.mcp_read_scope),
         )
     return app
 
@@ -1043,10 +1052,12 @@ def register_mcp_tools(mcp: MCPServer) -> None:
     show_default=True,
     help="Log level to use",
 )
-def main(transport, log_level) -> int:
+def main(transport, log_level) -> None:
     """
     FHIR MCP Server - helping you expose any FHIR Server or API as a MCP Server.
     """
+    # Click ignores a command's return value in standalone mode, so failures raise
+    # SystemExit(1) to reach the process exit status (Docker, Kubernetes, systemd).
 
     logging.basicConfig(
         level=getattr(logging, log_level.upper()),
@@ -1054,8 +1065,9 @@ def main(transport, log_level) -> int:
     )
     try:
         if transport == "stdio" and configs.mcp_auth_mode != "disabled":
-            # The MCP authorization flow is for HTTP transports; stdio relies on the
-            # local process boundary and takes its FHIR credential from the environment.
+            # The MCP authorization flow is for HTTP transports; stdio relies on the local
+            # process boundary. With no MCP token there is no agent to link, so stdio sends
+            # FHIR requests without a credential (an open FHIR server).
             logger.info("MCP authorization does not apply to the stdio transport.")
             configs.mcp_auth_mode = "disabled"
         configs.validate_for_startup()
@@ -1079,11 +1091,10 @@ def main(transport, log_level) -> int:
             )
     except ConfigurationError as ex:
         logger.error("Invalid configuration: %s", ex)
-        return 1
+        raise SystemExit(1) from ex
     except Exception as ex:
         logger.error(
             "Unable to run the FHIR MCP server. Caused by, %s", ex, exc_info=True
         )
-        return 1
-    return 0
+        raise SystemExit(1) from ex
 

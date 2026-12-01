@@ -170,9 +170,50 @@ class TestAgentSignInConfiguration:
             with pytest.raises(ConfigurationError, match="openid"):
                 config.validate_for_startup()
 
+    def test_requires_fhir_user_scope(self):
+        with patch.dict(os.environ, {}, clear=True):
+            config = ServerConfigs(
+                mcp_idp_issuer="https://idp.example.com", server_client_id="a",
+                server_scopes="openid launch/patient patient/*.read", _env_file=None,
+            )
+            with pytest.raises(ConfigurationError, match="missing: fhirUser"):
+                config.validate_for_startup()
+
     def test_complete_configuration_passes(self):
         with patch.dict(os.environ, {}, clear=True):
             ServerConfigs(
                 mcp_idp_issuer="https://idp.example.com", server_client_id="a", server_scopes="openid fhirUser",
                 _env_file=None,
             ).validate_for_startup()
+
+
+class TestRemovedSettings:
+    """Settings removed in this version stop startup with a migration hint, from the
+    environment or from .env, instead of being silently ignored."""
+
+    BASE = {"FHIR_MCP_IDP_ISSUER": "https://idp.example.com"}
+
+    @pytest.mark.parametrize(
+        "name, value, hint",
+        [
+            ("FHIR_SERVER_ACCESS_TOKEN", "abc", "FHIR_SERVER_CLIENT_ID"),
+            ("FHIR_SERVER_DISABLE_AUTHORIZATION", "true", "FHIR_MCP_AUTH_MODE=disabled"),
+            ("FHIR_SERVER_DISABLE_AUTHORIZATION", "false", "FHIR_MCP_AUTH_MODE=disabled"),
+        ],
+    )
+    def test_removed_setting_in_the_environment_stops_startup(self, name, value, hint):
+        with patch.dict(os.environ, {**self.BASE, name: value}, clear=True):
+            with pytest.raises(ConfigurationError, match=f"{name} is no longer supported") as error:
+                ServerConfigs(_env_file=None).validate_for_startup()
+        assert hint in str(error.value)
+
+    def test_removed_setting_in_the_env_file_stops_startup(self, tmp_path):
+        env_file = tmp_path / ".env"
+        env_file.write_text("FHIR_SERVER_ACCESS_TOKEN=abc\n", encoding="utf-8")
+        with patch.dict(os.environ, self.BASE, clear=True):
+            with pytest.raises(ConfigurationError, match="FHIR_SERVER_ACCESS_TOKEN is no longer supported"):
+                ServerConfigs(_env_file=env_file).validate_for_startup()
+
+    def test_without_removed_settings_startup_passes(self):
+        with patch.dict(os.environ, self.BASE, clear=True):
+            ServerConfigs(_env_file=None).validate_for_startup()

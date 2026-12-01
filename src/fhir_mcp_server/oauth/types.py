@@ -74,6 +74,11 @@ class ServerConfigs(BaseSettings):
     server_token_url: str | None = None
     server_ca_cert: str | None = None
 
+    # Removed settings. They are still read (from the environment and .env) only so that
+    # startup can refuse them with a migration hint instead of silently ignoring them.
+    server_access_token: str | None = None
+    server_disable_authorization: str | None = None
+
     @property
     def metadata_url(self) -> str:
         return f"{self.server_base_url.rstrip('/')}/metadata?_format=json"
@@ -106,7 +111,21 @@ class ServerConfigs(BaseSettings):
         return _split(self.mcp_allowed_origins)
 
     def validate_for_startup(self) -> None:
-        """Reject incomplete configurations with a clear message."""
+        """Reject incomplete or outdated configurations with a clear message."""
+        if self.server_access_token is not None:
+            raise ConfigurationError(
+                "FHIR_SERVER_ACCESS_TOKEN is no longer supported, and requests would otherwise go "
+                "to the FHIR server without it. Remove it. For per-user FHIR access, set "
+                "FHIR_SERVER_CLIENT_ID (and FHIR_SERVER_CLIENT_SECRET, FHIR_SERVER_SCOPES) so each user "
+                "signs in at the FHIR server for the agent they link. For an open FHIR server, "
+                "leave FHIR_SERVER_CLIENT_ID unset. See \"Upgrading from earlier versions\" in the README."
+            )
+        if self.server_disable_authorization is not None:
+            raise ConfigurationError(
+                "FHIR_SERVER_DISABLE_AUTHORIZATION is no longer supported. Remove it. To run without "
+                "MCP authorization (local development only), set FHIR_MCP_AUTH_MODE=disabled; "
+                "otherwise set FHIR_MCP_AUTH_MODE=resource_server and FHIR_MCP_IDP_ISSUER."
+            )
         if self.mcp_auth_mode == "resource_server":
             if not self.mcp_idp_issuer:
                 raise ConfigurationError(
@@ -120,9 +139,12 @@ class ServerConfigs(BaseSettings):
                     "FHIR_SERVER_CLIENT_ID needs FHIR_MCP_AUTH_MODE=resource_server: each user's FHIR "
                     "sign-in is tied to the agent named by its MCP access token."
                 )
-            if "openid" not in self.scopes:
+            missing = [scope for scope in ("openid", "fhirUser") if scope not in self.scopes]
+            if missing:
                 raise ConfigurationError(
-                    "FHIR_SERVER_SCOPES needs `openid fhirUser`, so the FHIR server says who signed in."
+                    f"FHIR_SERVER_SCOPES needs `openid fhirUser` (missing: {' '.join(missing)}), so the "
+                    "FHIR server's ID token says who signed in. The SMART `patient` context is not "
+                    "used for this: it names the selected patient, not the person who signed in."
                 )
 
 

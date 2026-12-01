@@ -30,14 +30,20 @@ sign-in states of the browser flow.
 
 from typing import Any
 
-from fhir_mcp_server.memory_store import MemoryStore
+from fhir_mcp_server.memory_store import MemoryStore, StoreFullError
+
+__all__ = ["AgentSessions", "StoreFullError"]
 
 
 class AgentSessions:
-    """A key-value map with a per-entry expiry. Values are JSON-compatible."""
+    """A key-value map with a per-entry expiry. Values are JSON-compatible. With
+    `max_items`, `put` of a new key raises StoreFullError once the map is full."""
 
-    def __init__(self) -> None:
-        self._items = MemoryStore()
+    def __init__(self, max_items: int | None = None) -> None:
+        self._items = MemoryStore(max_items)
+
+    def __len__(self) -> int:
+        return len(self._items)
 
     async def get(self, key: str) -> Any | None:
         """The value, or None if it is missing or expired."""
