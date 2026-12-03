@@ -262,7 +262,7 @@ class TestGetCapabilityStatement:
             "fhirVersion": "4.0.1"
         }
         
-        with patch('fhir_mcp_server.utils.create_mcp_http_client') as mock_client_context:
+        with patch('fhir_mcp_server.utils.create_metadata_http_client') as mock_client_context:
             mock_client = AsyncMock()
             mock_response = Mock()
             mock_response.json.return_value = expected_metadata
@@ -283,7 +283,7 @@ class TestGetCapabilityStatement:
         """Test capability statement retrieval with HTTP error."""
         metadata_url = "https://example.fhir.org/R4/metadata"
         
-        with patch('fhir_mcp_server.utils.create_mcp_http_client') as mock_client_context:
+        with patch('fhir_mcp_server.utils.create_metadata_http_client') as mock_client_context:
             mock_client = AsyncMock()
             mock_response = Mock()
             mock_response.raise_for_status.side_effect = Exception("HTTP 404")
@@ -298,7 +298,7 @@ class TestGetCapabilityStatement:
         """Test capability statement retrieval with JSON decode error."""
         metadata_url = "https://example.fhir.org/R4/metadata"
         
-        with patch('fhir_mcp_server.utils.create_mcp_http_client') as mock_client_context:
+        with patch('fhir_mcp_server.utils.create_metadata_http_client') as mock_client_context:
             mock_client = AsyncMock()
             mock_response = Mock()
             mock_response.json.side_effect = json.JSONDecodeError("Invalid JSON", "", 0)

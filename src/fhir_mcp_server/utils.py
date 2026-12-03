@@ -15,16 +15,18 @@
 # under the License.
 
 import aiohttp
+import httpx2
 import logging
 import re
+import ssl
 
 from pydantic import ValidationError
 
+from fhir_mcp_server.backend_auth import fhir_tls
 from fhir_mcp_server.oauth import ServerConfigs
 
 from typing import Any, Dict, List, Optional
 from fhirpy import AsyncFHIRClient
-from mcp.shared._httpx_utils import create_mcp_http_client
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -45,6 +47,8 @@ async def create_async_fhir_client(
     }
     if access_token:
         client_kwargs["authorization"] = f"Bearer {access_token}"
+    if config.server_ca_cert:
+        client_kwargs["aiohttp_config"]["ssl"] = fhir_tls(config)
 
     return AsyncFHIRClient(**client_kwargs)
 
@@ -183,18 +187,40 @@ async def get_operation_outcome(
     }
 
 
-async def get_capability_statement(metadata_url: str) -> Dict[str, Any]:
+class MetadataUnauthorized(ValueError):
+    """The FHIR server answered 401 to a metadata request that carried a credential."""
+
+
+def create_metadata_http_client(verify: ssl.SSLContext | bool = True) -> httpx2.AsyncClient:
+    """HTTP client for the FHIR metadata endpoint, trusting FHIR_SERVER_CA_CERT when set
+    (see `fhir_tls`), like the FHIR resource calls and SMART discovery."""
+    return httpx2.AsyncClient(verify=verify, timeout=httpx2.Timeout(30.0))
+
+
+async def get_capability_statement(
+    metadata_url: str, access_token: str | None = None, verify: ssl.SSLContext | bool = True
+) -> Dict[str, Any]:
     """
     Discover CapabilityStatement from server's metadata endpoint.
+    The backend credential is sent when there is one (e.g. a gateway protects metadata too).
+    Raises MetadataUnauthorized when that credential is rejected (401), so the caller can
+    retry anonymously; any other failure raises ValueError.
     """
+    headers = get_default_headers()
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
     try:
         logger.debug(f"Fetching CapabilityStatement from {metadata_url}")
-        async with create_mcp_http_client() as client:
-            response = await client.get(url=metadata_url, headers=get_default_headers())
+        async with create_metadata_http_client(verify) as client:
+            response = await client.get(url=metadata_url, headers=headers)
+            if access_token and response.status_code == 401:
+                raise MetadataUnauthorized("The FHIR server rejected the credential for its metadata.")
             response.raise_for_status()
             metadata_json = response.json()
             logger.debug(f"OAuth metadata discovered: {metadata_json}")
             return metadata_json
+    except MetadataUnauthorized:
+        raise
     except Exception as ex:
         logger.exception(
             "Unable to invoke the FHIR metadata endpoint. Caused by, ", exc_info=ex
@@ -236,3 +262,4 @@ def build_user_profile(resource: Dict[str, Any]) -> Dict[str, Any]:
             profile[field] = value
 
     return profile
+
