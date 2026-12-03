@@ -16,6 +16,9 @@
 
 """A small in-memory key-value store with expiry.
 
+Lifetimes use the monotonic clock, so a system clock correction neither cuts an
+entry short nor keeps it past its time-to-live.
+
 Used behind the agent session map (fhir_mcp_server.agent_sessions).
 Everything is lost on restart, and replicas do not share it.
 """
@@ -44,7 +47,7 @@ class MemoryStore:
         self._purge()
         if self._max_items is not None and key not in self._items and len(self._items) >= self._max_items:
             raise StoreFullError(f"the store already holds {self._max_items} entries")
-        expires_at = time.time() + ttl_seconds
+        expires_at = time.monotonic() + ttl_seconds
         self._items[key] = (expires_at, value)
         heapq.heappush(self._expiries, (expires_at, key))
         if len(self._expiries) > 2 * len(self._items) + 64:
@@ -55,7 +58,7 @@ class MemoryStore:
         if item is None:
             return None
         expires_at, value = item
-        if expires_at <= time.time():
+        if expires_at <= time.monotonic():
             self._items.pop(key, None)
             return None
         return value
@@ -70,10 +73,13 @@ class MemoryStore:
         self._items.pop(key, None)
 
     def __len__(self) -> int:
+        """The number of live entries: expired ones are dropped first, so they never
+        count towards `max_items`."""
+        self._purge()
         return len(self._items)
 
     def _purge(self) -> None:
-        now = time.time()
+        now = time.monotonic()
         while self._expiries and self._expiries[0][0] <= now:
             expires_at, key = heapq.heappop(self._expiries)
             item = self._items.get(key)

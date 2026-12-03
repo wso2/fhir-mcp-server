@@ -24,7 +24,8 @@ reuses it until shortly before it expires.
 
 Settings: the JSON file named by FHIR_AGENT_CONFIG, by default
 `~/.fhir-agent/agent.json` (see agent.example.json). Keep it outside any
-repository: it holds the agent's secret. The cached token is kept next to it.
+repository: it holds the agent's secret. The cached token is kept next to it,
+readable by its owner only, and reused only for the same agent settings.
 
 Standard library only. It prints only the headers, and errors without the secret.
 """
@@ -62,23 +63,51 @@ def fetch_token(config: dict) -> dict:
             "Content-Type": "application/x-www-form-urlencoded",
         },
     )
-    # With ca_cert, trust only that CA (an IdP with a self-signed certificate); else the system's CAs.
-    tls = ssl.create_default_context(cafile=config.get("ca_cert") or None)
+    # The system's CAs, plus ca_cert when set (an IdP with a self-signed certificate).
+    tls = ssl.create_default_context()
+    if config.get("ca_cert"):
+        tls.load_verify_locations(cafile=config["ca_cert"])
     with urllib.request.urlopen(request, context=tls, timeout=8) as response:
         payload = json.load(response)
     expires_in = float(payload.get("expires_in") or DEFAULT_EXPIRES_IN_SECONDS)
     return {"access_token": payload["access_token"], "expires_at": time.time() + expires_in}
 
 
+def cache_identity(config: dict) -> dict:
+    """What a cached token was issued for. Two configurations in one folder share the
+    cache file, so a token is reused only for the same agent, IdP, resource and scope."""
+    return {key: config.get(key) for key in ("client_id", "token_endpoint", "resource", "scope")}
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write the file readable by its owner only (0600 on POSIX), also when replacing it:
+    it holds a bearer token. The new file is created private, then moved into place."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            file.write(text)
+        os.chmod(temporary, 0o600)  # in case the file already existed with wider permissions
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def main() -> None:
     config = json.loads(CONFIG.read_text(encoding="utf-8"))
+    identity = cache_identity(config)
     try:
         cached = json.loads(CACHE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         cached = None
-    if not cached or cached["expires_at"] - RENEW_BEFORE_SECONDS <= time.time():
-        cached = fetch_token(config)
-        CACHE.write_text(json.dumps(cached), encoding="utf-8")
+    if (
+        not isinstance(cached, dict)
+        or cached.get("identity") != identity
+        or cached.get("expires_at", 0) - RENEW_BEFORE_SECONDS <= time.time()
+    ):
+        cached = {**fetch_token(config), "identity": identity}
+        write_private(CACHE, json.dumps(cached))
     print(json.dumps({"Authorization": f"Bearer {cached['access_token']}"}))
 
 

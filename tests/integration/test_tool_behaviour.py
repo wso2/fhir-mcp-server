@@ -179,21 +179,20 @@ async def test_create_defaults_resource_type_and_returns_stored_resource(
     assert result["gender"] == "female"
 
 
-async def test_create_fhir_server_error_surfaces_as_tool_error(
+async def test_create_fhir_server_error_returns_the_operation_outcome(
     mcp_server: Any, fhir_stub: FhirStub, protocol_mode
 ):
-    # Existing defect, recorded as-is: on a FHIR error the tool returns the
-    # OperationOutcome `issue` list, which does not match its dict output
-    # schema, so the client gets a validation error instead of the issues.
+    # On a FHIR error the tool returns the FHIR server's OperationOutcome resource, which
+    # matches its dict output schema, so the client sees the issues.
     async with connect(mcp_server, protocol_mode) as session:
         result = await session.call_tool(
             "create", {"type": "Observation", "payload": {"code": {"text": "x"}}}
         )
 
-    # SDK 1.x appended the validation details to this text; SDK 2.x does not.
     assert fhir_stub.calls() == [("POST", "/Observation")]
-    assert result.is_error
-    assert result.text.startswith("Error executing tool create")
+    assert not result.is_error
+    assert result.text["resourceType"] == "OperationOutcome"
+    assert result.text["issue"][0]["diagnostics"] == "Observation.status is required"
 
 
 # update

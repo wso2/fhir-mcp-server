@@ -28,6 +28,8 @@ import logging
 
 from typing import Dict, List
 
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
+from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from fhir_mcp_server.oauth.types import ServerConfigs
@@ -102,10 +104,14 @@ class ToolScopeMiddleware:
         app: ASGIApp,
         scopes: Dict[str, str],
         resource_metadata_url: str,
+        max_body_size: int = DEFAULT_MAX_REQUEST_BODY_SIZE,
     ) -> None:
         self.app = app
         self.scopes = scopes
         self.resource_metadata_url = resource_metadata_url
+        # The body is read here, before the SDK's transport applies its own limit, so the
+        # same limit applies here: a larger body is refused before it is held in memory.
+        self.max_body_size = max_body_size
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         auth = scope.get("auth")
@@ -115,21 +121,36 @@ class ToolScopeMiddleware:
             await self.app(scope, receive, send)
             return
 
+        for name, value in scope.get("headers", []):
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    continue
+                if declared > self.max_body_size:
+                    await Response("Request body too large", status_code=413)(scope, receive, send)
+                    return
+
         messages: List[Message] = []
-        body = b""
+        body = bytearray()
         while True:
             message = await receive()
             messages.append(message)
             if message["type"] != "http.request":
                 break
-            body += message.get("body", b"")
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > self.max_body_size:
+                # The same answer as the SDK's RequestBodyLimitMiddleware.
+                await Response("Request body too large", status_code=413)(scope, receive, send)
+                return
+            body.extend(chunk)
             if not message.get("more_body"):
                 break
 
         missing = sorted(
             {
                 self.scopes[name]
-                for name in _called_tools(body)
+                for name in _called_tools(bytes(body))
                 if name in self.scopes and self.scopes[name] not in auth.scopes
             }
         )

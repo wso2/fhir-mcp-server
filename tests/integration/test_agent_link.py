@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 import httpx2
 import pytest
 
+from mcp.client import InputRequiredRoundsExceededError
 from mcp.shared.exceptions import UrlElicitationRequiredError
 from mcp_types import ElicitResult
 
@@ -373,6 +374,32 @@ async def test_others_cannot_revoke_an_agent(serve_federated, idp_stub, smart_au
         assert await server_module.fhir_connect.session("agent-1", "agent-1") is not None
 
 
+async def test_revoke_post_checks_the_account(serve_federated, idp_stub, smart_auth):
+    # The listing hides other people's agents, but the POST itself must also refuse: a
+    # second account with its own valid management token tries to revoke agent-1.
+    with serve_federated() as url:
+        async with connect(url, MODERN, token=agent_token(idp_stub, url),
+                           elicitation_callback=BrowserCallback(tools=["read"])) as session:
+            await session.call_tool("read", {"type": "Patient", "id": "123"})
+        smart_auth.fhir_user = "Practitioner/someone-else"
+        async with connect(url, MODERN, token=agent_token(idp_stub, url, agent="agent-2"),
+                           elicitation_callback=BrowserCallback(tools=["read"])) as session:
+            await session.call_tool("read", {"type": "Patient", "id": "123"})
+        origin = url.removesuffix("/mcp")
+        async with httpx2.AsyncClient(follow_redirects=True, timeout=30) as browser:
+            page = await browser.get(f"{origin}{AGENTS_PATH}")  # signs in as someone-else
+            assert "agent-2" in page.text and "agent-1" not in page.text
+            manage = re.search(r"name='manage' value='([^']+)'", page.text).group(1)
+            await browser.post(
+                f"{origin}{REVOKE_PATH}", data={"manage": manage, "client": "agent-1", "sub": "agent-1"}
+            )
+        first = await server_module.fhir_connect.session("agent-1", "agent-1")
+        second = await server_module.fhir_connect.session("agent-2", "agent-2")
+
+    assert first is not None and first["identity"] == "Practitioner/practitioner-1", "agent-1 stays linked"
+    assert second is not None
+
+
 async def test_legacy_client_without_declared_capabilities_gets_the_link_as_text(serve_federated, idp_stub, fhir_stub):
     # Pre-2026 requests to this stateless endpoint carry no client capabilities. The
     # server must not send an elicitation mode the client has not declared, so it gives
@@ -481,6 +508,80 @@ async def test_fhir_login_handed_to_another_browser_is_refused(serve_federated, 
     assert handed_over.text == "Forbidden"
     assert smart_auth.grants == [], "the FHIR code must not be exchanged"
     assert fhir_stub.requests == []
+
+
+async def test_callback_from_another_browser_leaves_the_sign_in_usable(serve_federated, idp_stub, smart_auth):
+    # A refused callback must not use up the state: the real browser can still finish.
+    with serve_federated():
+        link = await server_module.fhir_connect.connect_link("agent-1", "agent-1", None, ["fhir-read"], "read")
+        async with httpx2.AsyncClient(timeout=30) as owner, httpx2.AsyncClient(timeout=30) as other:
+            submitted = await consent(owner, link)
+            callback_url = (await owner.get(submitted.headers["location"])).headers["location"]
+            refused = await other.get(callback_url)
+            finished = await owner.get(callback_url)
+        record = await server_module.fhir_connect.session("agent-1", "agent-1")
+
+    assert refused.status_code == 403
+    assert finished.status_code == 200 and "Agent linked" in finished.text
+    assert record is not None
+
+
+async def test_two_sign_ins_in_one_browser_both_finish(serve_federated, idp_stub, smart_auth):
+    # Linking an agent, then opening the agents page in another tab before finishing:
+    # the second sign-in must not break the first one's callback.
+    with serve_federated() as url:
+        origin = url.removesuffix("/mcp")
+        link = await server_module.fhir_connect.connect_link("agent-1", "agent-1", None, ["fhir-read"], "read")
+        async with httpx2.AsyncClient(timeout=30) as browser:
+            first = (await consent(browser, link)).headers["location"]
+            second = (await browser.get(f"{origin}{AGENTS_PATH}")).headers["location"]
+            second_callback = (await browser.get(second)).headers["location"]
+            first_callback = (await browser.get(first)).headers["location"]
+            agents_page = await browser.get(second_callback)
+            linked = await browser.get(first_callback)
+
+    assert agents_page.status_code == 200
+    assert linked.status_code == 200 and "Agent linked" in linked.text
+
+
+async def test_a_second_first_time_sign_in_cannot_replace_the_link(serve_federated, idp_stub, smart_auth):
+    # Two sign-ins start before the agent is linked. The first links it; the second, by
+    # another account, must not replace that link.
+    with serve_federated():
+        fc = server_module.fhir_connect
+        link_a = await fc.connect_link("agent-1", "agent-1", None, ["fhir-read"], "read")
+        async with httpx2.AsyncClient(timeout=30) as a:
+            to_fhir_a = (await consent(a, link_a)).headers["location"]
+            link_b = await fc.connect_link("agent-1", "agent-1", None, ["fhir-read"], "search")
+            async with httpx2.AsyncClient(timeout=30) as b:
+                to_fhir_b = (await consent(b, link_b)).headers["location"]
+                callback_a = (await a.get(to_fhir_a)).headers["location"]
+                smart_auth.fhir_user = "Practitioner/someone-else"
+                callback_b = (await b.get(to_fhir_b)).headers["location"]
+                smart_auth.fhir_user = "Practitioner/practitioner-1"
+                first = await a.get(callback_a)
+                smart_auth.fhir_user = "Practitioner/someone-else"
+                second = await b.get(callback_b)
+        record = await fc.session("agent-1", "agent-1")
+
+    assert first.status_code == 200
+    assert second.status_code == 409
+    assert record["identity"] == "Practitioner/practitioner-1"
+
+
+async def test_token_naming_another_user_cannot_use_the_linked_account(serve_federated, idp_stub, fhir_stub):
+    # Linked by Practitioner/practitioner-1; a later token for the same agent names someone else.
+    with serve_federated() as url:
+        async with connect(url, MODERN, token=mcp_token(idp_stub, url), elicitation_callback=BrowserCallback()) as session:
+            await session.call_tool("read", {"type": "Patient", "id": "123"})
+        other = idp_stub.token(url, "fhir-read", fhirUser="Practitioner/someone-else")
+        async with connect(url, MODERN, token=other) as session:
+            result = await session.call_tool("read", {"type": "Patient", "id": "123"})
+
+    issue = result.text["issue"][0]
+    assert issue["code"] == "login"
+    assert issue["diagnostics"].startswith(server_module.FHIR_OTHER_USER_MESSAGE)
+    assert len(fhir_stub.requests) == 1, "the second call did not reach the FHIR server"
 
 
 async def test_connect_link_works_once(serve_federated, idp_stub):
@@ -598,7 +699,9 @@ async def test_sign_in_without_fhir_user_is_refused_even_with_a_patient_context(
     callback = BrowserCallback()
     with serve_federated() as url:
         async with connect(url, MODERN, token=agent_token(idp_stub, url), elicitation_callback=callback) as session:
-            with pytest.raises(Exception):  # the link never completes
+            # The link never completes, so the server keeps asking for it until the
+            # client gives up; the tool never runs.
+            with pytest.raises(InputRequiredRoundsExceededError):
                 await session.call_tool("read", {"type": "Patient", "id": "123"})
         assert await server_module.fhir_connect.session("agent-1", "agent-1") is None
 
@@ -614,7 +717,9 @@ async def test_fhir_user_check_refuses_a_different_person(serve_fhir_user_check,
     with serve_fhir_user_check() as url:
         token = idp_stub.token(url, "fhir-read", fhirUser=f"{EPIC_BASE}/Patient/123")
         async with connect(url, MODERN, token=token, elicitation_callback=callback) as session:
-            with pytest.raises(Exception):
+            # The sign-in is refused, so the server keeps asking for the link until the
+            # client gives up; the tool never runs with the other person's account.
+            with pytest.raises(InputRequiredRoundsExceededError):
                 await session.call_tool("read", {"type": "Patient", "id": "123"})
         assert await server_module.fhir_connect.user_token("user-1", "mcp-client") is None
 

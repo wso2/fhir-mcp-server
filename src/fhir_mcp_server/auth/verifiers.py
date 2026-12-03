@@ -24,6 +24,7 @@ import logging
 import ssl
 
 from typing import Any, Dict, Iterable
+from urllib.parse import urlsplit, urlunsplit
 
 import anyio
 import httpx2
@@ -39,10 +40,20 @@ logger: logging.Logger = logging.getLogger(__name__)
 # public material forge tokens.
 ALLOWED_ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384"]
 CLOCK_SKEW_SECONDS = 60
-DISCOVERY_PATHS = (
-    "/.well-known/oauth-authorization-server",
-    "/.well-known/openid-configuration",
-)
+def discovery_urls(issuer: str) -> list[str]:
+    """Where the IdP's metadata may be published, in order: RFC 8414 (the well-known
+    segment goes before the issuer's path), OpenID Connect discovery (appended to the
+    issuer), then the RFC 8414 name appended, which some IdPs use for issuers with a path."""
+    parts = urlsplit(issuer)
+    origin = urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+    path = parts.path.rstrip("/")
+    base = issuer.rstrip("/")
+    urls = [
+        f"{origin}/.well-known/oauth-authorization-server{path}",
+        f"{base}/.well-known/openid-configuration",
+        f"{base}/.well-known/oauth-authorization-server",
+    ]
+    return list(dict.fromkeys(urls))
 
 
 def ssl_context(ca_cert: str | None) -> ssl.SSLContext:
@@ -72,7 +83,9 @@ class IdpTokenVerifier(TokenVerifier):
     """Issuer and audience checks, and IdP discovery."""
 
     def __init__(self, configs: ServerConfigs) -> None:
-        self.issuer = configs.mcp_idp_issuer.rstrip("/")
+        # Kept exactly as configured: issuer identifiers are compared character for
+        # character (RFC 8414 section 3.3, RFC 9068), trailing slash included.
+        self.issuer = configs.mcp_idp_issuer
         self.resource = configs.effective_resource_url
         self._configs = configs
         self._tls = ssl_context(configs.mcp_idp_ca_cert)
@@ -88,11 +101,16 @@ class IdpTokenVerifier(TokenVerifier):
 
     async def _discover(self) -> Dict[str, Any]:
         async with httpx2.AsyncClient(verify=self._tls, timeout=10) as client:
-            for path in DISCOVERY_PATHS:
-                response = await client.get(f"{self.issuer}{path}")
+            for url in discovery_urls(self.issuer):
+                response = await client.get(url)
                 if response.status_code == 200:
-                    metadata = response.json()
-                    if not _same_url(str(metadata.get("issuer", "")), self.issuer):
+                    try:
+                        metadata = response.json()
+                    except ValueError:
+                        continue
+                    if not isinstance(metadata, dict):
+                        continue
+                    if metadata.get("issuer") != self.issuer:
                         raise ValueError(
                             f"IdP metadata issuer {metadata.get('issuer')!r} does not match "
                             f"FHIR_MCP_IDP_ISSUER {self.issuer!r}"
@@ -102,7 +120,7 @@ class IdpTokenVerifier(TokenVerifier):
 
     def _access_token(self, token: str, claims: Dict[str, Any]) -> AccessToken | None:
         """Check the issuer and audience and build the SDK's AccessToken."""
-        if not _same_url(str(claims.get("iss", "")), self.issuer):
+        if claims.get("iss") != self.issuer:
             logger.info("Rejected token: issuer %r is not the configured IdP", claims.get("iss"))
             return None
         if not any(_same_url(aud, self.resource) for aud in _audiences(claims.get("aud"))):

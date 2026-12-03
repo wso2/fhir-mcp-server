@@ -50,6 +50,7 @@ class SmartAuthStub:
         self.issued = 0
         self._codes: Dict[str, Dict[str, str]] = {}
         self._refresh_tokens: set[str] = set()
+        self._lock = threading.Lock()
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -113,19 +114,23 @@ class SmartAuthStub:
                     if request is None or request.get("code_challenge") != challenge:
                         self._json(400, {"error": "invalid_grant"})
                         return
-                elif form.get("grant_type") == "refresh_token":
-                    if form.get("refresh_token") not in stub._refresh_tokens:
-                        self._json(400, {"error": "invalid_grant"})
-                        return
-                    stub._refresh_tokens.discard(form["refresh_token"])
-                else:
+                elif form.get("grant_type") != "refresh_token":
                     self._json(400, {"error": "unsupported_grant_type"})
                     return
-                stub.issued += 1
-                refresh = f"ehr-refresh-{stub.issued}"
-                stub._refresh_tokens.add(refresh)
+                with stub._lock:
+                    # Check, use up and replace the refresh token in one step, so two
+                    # concurrent requests cannot both succeed with the same token.
+                    if form.get("grant_type") == "refresh_token":
+                        if form.get("refresh_token") not in stub._refresh_tokens:
+                            self._json(400, {"error": "invalid_grant"})
+                            return
+                        stub._refresh_tokens.discard(form["refresh_token"])
+                    stub.issued += 1
+                    issued = stub.issued
+                    refresh = f"ehr-refresh-{issued}"
+                    stub._refresh_tokens.add(refresh)
                 response: Dict[str, Any] = {
-                    "access_token": f"ehr-user-token-{stub.issued}",
+                    "access_token": f"ehr-user-token-{issued}",
                     "token_type": "Bearer",
                     "expires_in": stub.expires_in,
                     "refresh_token": refresh,

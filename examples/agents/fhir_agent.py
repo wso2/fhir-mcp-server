@@ -99,8 +99,11 @@ async def main() -> None:
         scope=config.get("scope"),
         issuer=config["issuer"],  # the agent's secret is only ever sent to this IdP
     )
-    # With ca_cert, trust only that CA (an IdP with a self-signed certificate); else the system's CAs.
-    tls = ssl.create_default_context(cafile=config.get("ca_cert") or None)
+    # The system's CAs, plus ca_cert when set (an IdP with a self-signed certificate). The
+    # same context verifies the MCP server, which may use a public certificate.
+    tls = ssl.create_default_context()
+    if config.get("ca_cert"):
+        tls.load_verify_locations(cafile=config["ca_cert"])
     http_client = httpx2.AsyncClient(auth=auth, verify=tls, timeout=60)
     target = streamable_http_client(config["resource"], http_client=http_client)
     async with Client(target, mode="2026-07-28", elicitation_callback=ask_user) as client:

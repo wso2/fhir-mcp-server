@@ -126,6 +126,14 @@ class ServerConfigs(BaseSettings):
                 "MCP authorization (local development only), set FHIR_MCP_AUTH_MODE=disabled; "
                 "otherwise set FHIR_MCP_AUTH_MODE=resource_server and FHIR_MCP_IDP_ISSUER."
             )
+        if self.allowed_origins and not self.allowed_hosts:
+            # The origins are only applied together with the hosts (the SDK's DNS-rebinding
+            # protection takes both), so origins alone would be silently ignored.
+            raise ConfigurationError(
+                "FHIR_MCP_ALLOWED_ORIGINS is set but FHIR_MCP_ALLOWED_HOSTS is empty. Set "
+                "FHIR_MCP_ALLOWED_HOSTS to the Host header values your clients use (for example "
+                "`mcp.example.com` or `localhost:8000`) as well, or unset FHIR_MCP_ALLOWED_ORIGINS."
+            )
         if self.mcp_auth_mode == "resource_server":
             if not self.mcp_idp_issuer:
                 raise ConfigurationError(

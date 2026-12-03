@@ -451,7 +451,7 @@ uv run fhir-mcp-server --help
 - `FHIR_MCP_SERVER_URL`: If set, this value will be used as the server's base URL instead of generating it from host and port. Useful for custom URL configurations or when behind a proxy.
 - `FHIR_MCP_REQUEST_TIMEOUT`: Timeout duration in seconds for requests from the MCP server to the FHIR server (default: `30`).
 
-- `FHIR_MCP_ALLOWED_HOSTS` / `FHIR_MCP_ALLOWED_ORIGINS`: Space- or comma-separated `Host` and `Origin` header values to accept on HTTP transports. Set these when the server is reachable by a hostname other than `localhost`, so DNS-rebinding protection lets your clients through.
+- `FHIR_MCP_ALLOWED_HOSTS` / `FHIR_MCP_ALLOWED_ORIGINS`: Space- or comma-separated `Host` and `Origin` header values to accept on HTTP transports. Set these when the server is reachable by a hostname other than `localhost`, so DNS-rebinding protection lets your clients through. Origins apply only together with hosts: setting `FHIR_MCP_ALLOWED_ORIGINS` without `FHIR_MCP_ALLOWED_HOSTS` stops startup.
 - `FHIR_MCP_MAX_REQUEST_BODY_BYTES`: Largest request body accepted (SDK default: 4 MiB). Raise it if you create or update large FHIR resources.
 
 **MCP Authorization (MCP Client ↔ MCP Server):**
@@ -484,7 +484,7 @@ The server follows the [MCP 2026-07-28 authorization specification](https://mode
 1. A client calls `/mcp` without a token and receives `401` with a `WWW-Authenticate` header pointing to `/.well-known/oauth-protected-resource/mcp`. The challenge asks only for the read scope (least privilege); the metadata's `scopes_supported` lists the write and delete scopes too.
 2. That metadata names your IdP. The client signs the user in there (authorization code with PKCE) and asks for a token for the MCP endpoint.
 3. The client calls `/mcp` with `Authorization: Bearer <token>`. The server checks the signature, the issuer, the audience, the expiry and the tool's scope.
-4. A token without a tool's scope gets `403` with `error="insufficient_scope"` and the scope it needs, so the client can ask the user for more access.
+4. A token without a tool's scope gets `403` with `error="insufficient_scope"` and the scope it needs, so the client can ask the user for more access. This per-tool `403` is a Streamable HTTP feature; on the legacy SSE transport such a call returns a `forbidden` OperationOutcome instead.
 
 To set up an IdP:
 - Register the MCP server as a resource server (API) whose identifier is `FHIR_MCP_RESOURCE_URL`, e.g. `http://localhost:8000/mcp`.
@@ -693,7 +693,7 @@ In another terminal, check that the server asks for a token and names your IdP:
 curl -i -X POST http://localhost:8000/mcp -H "Content-Type: application/json" -d "{}"
 ```
 
-Expect `401 Unauthorized` with `WWW-Authenticate: Bearer ... resource_metadata="http://localhost:8000/.well-known/oauth-protected-resource/mcp", scope="fhir_read fhir_write fhir_delete"`.
+Expect `401 Unauthorized` with `WWW-Authenticate: Bearer ... resource_metadata="http://localhost:8000/.well-known/oauth-protected-resource/mcp", scope="fhir_read"` (only the read scope: write and delete are asked for when a tool needs them).
 
 ```bash
 curl http://localhost:8000/.well-known/oauth-protected-resource/mcp
@@ -703,7 +703,7 @@ Expect `"authorization_servers": ["https://localhost:8090"]`.
 
 ### 8. Connect an agent and link it
 
-Create `~/.fhir-agent/agent.json` from [agent.example.json](examples/agents/agent.example.json), with the agent's client ID and secret from step 4 and `"ca_cert"` set to the ThunderID certificate. Keep this file outside any repository.
+Create `~/.fhir-agent/agent.json` from [agent.example.json](examples/agents/agent.example.json), with the agent's client ID and secret from step 4 and `"ca_cert"` set to the ThunderID certificate. The example's `"scope"` uses the server's default scope names; with this guide's names set `"scope": "fhir_read fhir_write"` (the scopes must match `FHIR_MCP_*_SCOPE`). Keep this file outside any repository.
 
 Run the example agent:
 

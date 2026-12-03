@@ -34,7 +34,7 @@ class Clock:
 @pytest.fixture
 def clock():
     c = Clock()
-    with patch.object(memory_store_module, "time", SimpleNamespace(time=c)):
+    with patch.object(memory_store_module, "time", SimpleNamespace(monotonic=c)):
         yield c
 
 
@@ -80,3 +80,12 @@ def test_stale_heap_entries_are_compacted(clock):
         store.put("same", i, 1000)  # each replacement leaves a stale heap pair
     assert len(store._expiries) <= 2 * len(store) + 64 + 1
     assert store.get("same") == 999
+
+
+def test_len_counts_only_live_entries(clock):
+    # Expired entries must not keep a capped store "full".
+    store = MemoryStore(max_items=2)
+    store.put("a", 1, 10)
+    store.put("b", 2, 10)
+    clock.now += 11
+    assert len(store) == 0

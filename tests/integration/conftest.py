@@ -119,13 +119,14 @@ def serve_http(mcp: Any, port: int) -> Iterator[str]:
     )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.time() + 10
-    while not server.started:
-        if time.time() > deadline or not thread.is_alive():
-            raise RuntimeError("MCP HTTP server did not start")
-        time.sleep(0.05)
     try:
+        # Inside the try, so a server that starts too slowly is still told to stop.
+        thread.start()
+        deadline = time.time() + 10
+        while not server.started:
+            if time.time() > deadline or not thread.is_alive():
+                raise RuntimeError("MCP HTTP server did not start")
+            time.sleep(0.05)
         yield f"http://127.0.0.1:{port}/mcp"
     finally:
         server.should_exit = True

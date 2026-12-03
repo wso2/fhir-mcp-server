@@ -82,5 +82,7 @@ class TestFhirTls:
 
 def test_client_secret_basic_encodes_special_characters():
     header = client_secret_basic("app id", "s+e/c=r:et")["Authorization"]
-    decoded = base64.b64decode(header.removeprefix("Basic ")).decode()
+    scheme, _, credentials = header.partition(" ")
+    assert scheme == "Basic"
+    decoded = base64.b64decode(credentials).decode()
     assert decoded == "app+id:s%2Be%2Fc%3Dr%3Aet"

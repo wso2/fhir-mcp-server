@@ -187,6 +187,24 @@ class TestAgentSignInConfiguration:
             ).validate_for_startup()
 
 
+class TestAllowedOrigins:
+    def test_origins_without_hosts_stop_startup(self):
+        with patch.dict(os.environ, {"FHIR_MCP_AUTH_MODE": "disabled"}, clear=True):
+            config = ServerConfigs(mcp_allowed_origins="https://app.example.com", _env_file=None)
+            with pytest.raises(ConfigurationError, match="FHIR_MCP_ALLOWED_HOSTS is empty"):
+                config.validate_for_startup()
+
+    @pytest.mark.parametrize(
+        "values",
+        [{}, {"mcp_allowed_hosts": "mcp.example.com"},
+         {"mcp_allowed_hosts": "mcp.example.com", "mcp_allowed_origins": "https://app.example.com"}],
+        ids=["neither", "hosts-only", "both"],
+    )
+    def test_other_combinations_pass(self, values):
+        with patch.dict(os.environ, {"FHIR_MCP_AUTH_MODE": "disabled"}, clear=True):
+            ServerConfigs(_env_file=None, **values).validate_for_startup()
+
+
 class TestRemovedSettings:
     """Settings removed in this version stop startup with a migration hint, from the
     environment or from .env, instead of being silently ignored."""

@@ -47,7 +47,8 @@ def _stub_refresh(fc: FhirConnect, slow_release: anyio.Event, calls: List[str]) 
             await slow_release.wait()  # a token endpoint that hangs
         return {"access_token": f"new-{form['refresh_token']}"}
 
-    async def save(key: str, tokens: Dict[str, Any], record: Dict[str, Any]) -> str:
+    async def save(client: str, sub: str, tokens: Dict[str, Any], record: Dict[str, Any]) -> str:
+        key = _session_key(client, sub)
         await fc._sessions.put(key, {**record, "access_token": tokens["access_token"], "refresh_at": 1e12}, 3600)
         return tokens["access_token"]
 

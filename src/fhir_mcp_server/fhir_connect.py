@@ -47,7 +47,9 @@ to their account with the tools each may use, and revoke them.
 """
 
 import html
+import json
 import logging
+import re
 import secrets
 import time
 
@@ -81,6 +83,7 @@ TICKET_SECONDS = 600  # how long a connect link stays valid
 SIGN_IN_SECONDS = 600  # how long a browser has to finish the FHIR sign-in
 MANAGE_SECONDS = 600  # how long the agents page stays usable after signing in
 REFRESH_MARGIN_SECONDS = 60
+REFRESH_RETRY_SECONDS = 30  # wait before retrying a refresh that failed for a passing reason
 DEFAULT_EXPIRES_IN_SECONDS = 300
 REFRESH_TOKEN_KEEP_SECONDS = 24 * 3600  # how long a session is kept when a refresh token exists
 MAX_PENDING_SIGN_INS = 10_000  # FHIR sign-ins started but not finished, across all users
@@ -102,7 +105,17 @@ ALWAYS_ALLOWED_TOOLS = ("get_capabilities",)
 
 
 class FhirConnectError(RuntimeError):
-    """A sign-in step with the FHIR server failed."""
+    """A sign-in step with the FHIR server failed. `error` is the OAuth error code from
+    the token endpoint (for example `invalid_grant`), when it gave one."""
+
+    def __init__(self, message: str, error: str | None = None) -> None:
+        super().__init__(message)
+        self.error = error
+
+
+class FhirTokenUnavailable(FhirConnectError):
+    """The agent is linked, but its FHIR token expired and could not be refreshed for a
+    reason that may pass (timeout, server error). The link is kept; try again later."""
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -150,8 +163,28 @@ def _forbidden() -> Response:
     return Response("Forbidden", status_code=403, media_type="text/plain")
 
 
+_BROWSER_ID = re.compile(r"[A-Za-z0-9_-]{43}")  # secrets.token_urlsafe(32)
+
+
+def _agent_key(kind: str, client: str, sub: str) -> str:
+    """A store key for one agent. The client ID and subject are JSON-encoded together,
+    so values that contain `:` cannot collide (`("a:b", "c")` vs `("a", "b:c")`)."""
+    return f"{kind}:{json.dumps([client, sub])}"
+
+
 def _session_key(client: str, sub: str) -> str:
-    return f"session:{client}:{sub}"
+    return _agent_key("session", client, sub)
+
+
+def _link_key(client: str, sub: str) -> str:
+    """The agent's pending consent ticket."""
+    return _agent_key("link", client, sub)
+
+
+def _same_link(current: Dict[str, Any] | None, started: Dict[str, Any]) -> bool:
+    """Whether the session is still the link a refresh started from: not revoked, and not
+    replaced by a new consent (which gets a new link_id)."""
+    return current is not None and current.get("link_id") == started.get("link_id")
 
 
 class FhirConnect:
@@ -197,19 +230,25 @@ class FhirConnect:
             "scopes": sorted(set(scopes)),
             "tool": tool,
         }
-        ticket = await self._sessions.get(f"link:{client_id}:{sub}")
+        previous = await self._sessions.get(_link_key(client_id, sub))
+        ticket = previous
         if not ticket or await self._sessions.get(f"ticket:{ticket}") != owner:
+            if previous:
+                # One live ticket per agent: a new request (another tool, new scopes)
+                # replaces the older link, so declining the newest one withdraws them all.
+                await self._sessions.delete(f"ticket:{previous}")
             ticket = secrets.token_urlsafe(32)
             await self._sessions.put(f"ticket:{ticket}", owner, TICKET_SECONDS)
-            await self._sessions.put(f"link:{client_id}:{sub}", ticket, TICKET_SECONDS)
+            await self._sessions.put(_link_key(client_id, sub), ticket, TICKET_SECONDS)
         return f"{self._url(CONNECT_PATH)}?{urlencode({'ticket': ticket})}"
 
     async def cancel_link(self, sub: str, client_id: str = "") -> None:
-        """Withdraw the pending link after the user declined or cancelled it."""
-        ticket = await self._sessions.get(f"link:{client_id}:{sub}")
+        """Withdraw the pending link after the user declined or cancelled it. An agent has
+        at most one live ticket (see connect_link), which the pointer names."""
+        ticket = await self._sessions.get(_link_key(client_id, sub))
         if ticket:
             await self._sessions.delete(f"ticket:{ticket}")
-            await self._sessions.delete(f"link:{client_id}:{sub}")
+            await self._sessions.delete(_link_key(client_id, sub))
 
     async def session(self, sub: str, client_id: str = "") -> Dict[str, Any] | None:
         """The agent's session, without refreshing its FHIR token."""
@@ -229,8 +268,10 @@ class FhirConnect:
         record = await self._sessions.get(key)
         if record and record["refresh_at"] > time.time():
             return record["access_token"]
-        if not record or not record.get("refresh_token"):
-            if record and record["expires_at"] > time.time():
+        if not record:
+            return None
+        if not record.get("refresh_token"):
+            if record["expires_at"] > time.time():
                 return record["access_token"]  # no refresh token: use it until it expires
             await self._end_session(client_id, sub, record)
             return None
@@ -248,24 +289,63 @@ class FhirConnect:
                     {"grant_type": "refresh_token", "refresh_token": record["refresh_token"]}
                 )
             except FhirConnectError as ex:
-                logger.info("Could not refresh the FHIR token for an agent; asking the user to link it again: %s", ex)
-                await self._end_session(client_id, sub, record)
-                return None
-            return await self._save_session(key, tokens, record)
+                return await self._refresh_failed(client_id, sub, record, ex)
+            current = await self._sessions.get(key)
+            if not _same_link(current, record):
+                # Revoked or re-consented while the refresh ran: the result belongs to a
+                # link that no longer exists, so it must not restore or overwrite it.
+                logger.info("Discarded a FHIR token refresh: the agent's link changed meanwhile.")
+                return current["access_token"] if current and current["expires_at"] > time.time() else None
+            return await self._save_session(client_id, sub, tokens, current)
 
-    async def expire_token(self, sub: str, client_id: str = "") -> bool:
+    async def _refresh_failed(
+        self, client_id: str, sub: str, record: Dict[str, Any], ex: FhirConnectError
+    ) -> str | None:
+        """Only a refused grant ends the link. Anything else (timeout, server error,
+        misconfiguration) may pass, so the link is kept and the user is not asked again."""
+        key = _session_key(client_id, sub)
+        current = await self._sessions.get(key)
+        if not _same_link(current, record):
+            return current["access_token"] if current and current["expires_at"] > time.time() else None
+        if ex.error == "invalid_grant":
+            logger.info("The FHIR server refused the agent's refresh token; asking the user to link it again: %s", ex)
+            await self._end_session(client_id, sub, record)
+            return None
+        logger.warning("Could not refresh an agent's FHIR token; keeping its link and retrying later: %s", ex)
+        now = time.time()
+        if record["expires_at"] > now:
+            # The current token still works: use it, and wait a little before trying again.
+            retry_at = min(now + REFRESH_RETRY_SECONDS, record["expires_at"])
+            await self._sessions.put(key, {**record, "refresh_at": retry_at}, REFRESH_TOKEN_KEEP_SECONDS)
+            return record["access_token"]
+        raise FhirTokenUnavailable(str(ex), ex.error) from ex
+
+    async def expire_token(self, sub: str, client_id: str = "", access_token: str | None = None) -> bool:
         """Stop using the agent's FHIR access token, after the FHIR server rejected it:
         the next call refreshes it, or, without a refresh token, the user links the agent
-        again. True if there was a session."""
+        again. With `access_token`, only that token is expired: if the session already has
+        a newer one (another request refreshed it), it is kept. True if there was a session."""
         key = _session_key(client_id, sub)
         record = await self._sessions.get(key)
         if not record:
             return False
+        if access_token is not None and record["access_token"] != access_token:
+            return True  # already replaced; the retry uses the newer token
         if not record.get("refresh_token"):
             await self._end_session(client_id, sub, record)
             return True
         await self._sessions.put(key, {**record, "refresh_at": 0}, REFRESH_TOKEN_KEEP_SECONDS)
         return True
+
+    async def matches_token_user(self, sub: str, client_id: str, fhir_user: Any) -> bool:
+        """Whether the agent's link belongs to the FHIR user its current MCP token names.
+        True when the token names no one or the agent is not linked. A token that names a
+        different user than the link must not use the linked account."""
+        expected = _resource_ref(fhir_user)
+        if expected is None:
+            return True
+        identity = await self.user_identity(sub, client_id)
+        return identity is None or identity == expected
 
     async def user_identity(self, sub: str, client_id: str = "") -> str | None:
         """Who the agent acts for at the FHIR server, as `Type/id` (for example
@@ -376,19 +456,26 @@ class FhirConnect:
             return refused  # before the ticket is used, so the user can try the link again
         if not await self._sessions.pop(f"ticket:{ticket}"):
             return _page(400, "This link has expired", "Ask the agent to run the tool again to get a new link.")
-        await self._sessions.delete(f"link:{owner['client']}:{owner['sub']}")
-        # The FHIR sign-in must be the account the agent is already linked to, or the one
-        # named by the MCP token's fhirUser; a new agent's first sign-in names its user.
+        link_key = _link_key(owner["client"], owner["sub"])
+        if await self._sessions.get(link_key) == ticket:
+            await self._sessions.delete(link_key)
+        # The FHIR sign-in must be the user named by the MCP token's fhirUser, or else the
+        # account the agent is already linked to; a new agent's first sign-in names its user.
         current = await self.session(owner["sub"], owner["client"])
-        expect = (current or {}).get("identity") or _resource_ref(owner.get("fhir_user"))
+        expect = _resource_ref(owner.get("fhir_user")) or (current or {}).get("identity")
         response = await self._redirect_to_fhir(
+            request,
             {
                 "purpose": "link",
                 "sub": owner["sub"],
                 "client": owner["client"],
                 "expect": expect,
+                # The link this consent replaces (None for a first link). The callback
+                # commits only if it is still the live one, so two sign-ins started
+                # together cannot both link, and the second cannot replace the first.
+                "base_link": (current or {}).get("link_id"),
                 "tools": chosen,
-            }
+            },
         )
         response.delete_cookie(self._csrf_cookie_name(), path="/")
         return response
@@ -398,17 +485,22 @@ class FhirConnect:
         Anyone can open it, so each visit is rate limited and the pending sign-ins capped."""
         if refused := self._sign_in_refused(request):
             return refused
-        return await self._redirect_to_fhir({"purpose": "manage"})
+        return await self._redirect_to_fhir(request, {"purpose": "manage"})
 
     async def fhir_callback(self, request: Request) -> Response:
         """Step 3: the FHIR server's answer."""
         params = request.query_params
-        pending = await self._sign_ins.pop(f"fhir:{params.get('state', '')}")
+        state_key = f"fhir:{params.get('state', '')}"
+        pending = await self._sign_ins.get(state_key)
         if not pending:
             return _page(400, "Sign-in expired", "Start again from the link.")
+        # Checked before the state is used up, so a callback from another browser cannot
+        # spend the real user's sign-in.
         if not secrets.compare_digest(request.cookies.get(self._cookie_name(), ""), pending["browser"]):
             logger.warning("FHIR sign-in finished in a different browser than the one that opened the link.")
             return _forbidden()
+        if not await self._sign_ins.pop(state_key):
+            return _page(400, "Sign-in expired", "Start again from the link.")  # used meanwhile
         if params.get("error") or not params.get("code"):
             reason = params.get("error_description") or params.get("error", "")
             return _page(400, "FHIR sign-in was not completed", reason)
@@ -435,9 +527,19 @@ class FhirConnect:
                 # The tokens are dropped: someone other than the agent's user signed in.
                 logger.warning("FHIR sign-in refused: not the account this agent is linked to or named by its token.")
                 return _forbidden()
-            key = _session_key(pending["client"], pending["sub"])
-            await self._save_session(key, tokens, None, identity=identity, tools=pending["tools"])
-            await self._index(identity, pending["client"], pending["sub"])
+            live = await self.session(pending["sub"], pending["client"])
+            if (live or {}).get("link_id") != pending.get("base_link"):
+                # Another sign-in linked (or changed) this agent after this one started.
+                logger.warning("FHIR sign-in refused: the agent's link changed while the user was signing in.")
+                return _page(
+                    409,
+                    "This agent's link changed",
+                    "The agent was linked or changed while you were signing in. Ask the agent for a new link.",
+                )
+            await self._save_session(
+                pending["client"], pending["sub"], tokens, None,
+                identity=identity, tools=pending["tools"], link_id=secrets.token_urlsafe(16),
+            )
             logger.info(
                 "A user linked an agent (tools: %s; FHIR scope: %s).",
                 ", ".join(pending["tools"]),
@@ -452,7 +554,8 @@ class FhirConnect:
                 f"<p>To see or revoke your agents later, open <a href='{html.escape(AGENTS_PATH)}'>"
                 f"{html.escape(self._url(AGENTS_PATH))}</a>.</p>",
             )
-        response.delete_cookie(self._cookie_name(), path="/")
+        # The browser cookie is kept: other sign-ins started in this browser (another tab)
+        # use the same value and must still finish. It expires on its own.
         return response
 
     async def revoke(self, request: Request) -> Response:
@@ -512,7 +615,7 @@ class FhirConnect:
             entries = [e for e in await self._linked(identity) if (e["client"], e["sub"]) != (client, sub)]
             await self._sessions.put(f"owner:{identity}", entries, REFRESH_TOKEN_KEEP_SECONDS)
 
-    async def _redirect_to_fhir(self, pending: Dict[str, Any]) -> Response:
+    async def _redirect_to_fhir(self, request: Request, pending: Dict[str, Any]) -> Response:
         """Send the browser to the FHIR server's login, keeping `pending` for the callback."""
         try:
             endpoints = await self._fhir()
@@ -523,7 +626,11 @@ class FhirConnect:
         verifier, challenge = _pkce_pair()
         # Ties the FHIR sign-in to this browser. Without it, the FHIR login URL below could
         # be handed to someone else, whose FHIR account would then be attached to the agent.
-        browser = secrets.token_urlsafe(32)
+        # One value per browser, reused by every sign-in it starts, so a second sign-in in
+        # another tab does not break the first one's callback.
+        browser = request.cookies.get(self._cookie_name(), "")
+        if not _BROWSER_ID.fullmatch(browser):
+            browser = secrets.token_urlsafe(32)
         try:
             await self._sign_ins.put(
                 f"fhir:{state}", {**pending, "verifier": verifier, "browser": browser}, SIGN_IN_SECONDS
@@ -540,7 +647,10 @@ class FhirConnect:
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         }
-        response = RedirectResponse(f"{endpoints['authorize']}?{urlencode(query)}", status_code=303)
+        authorize = endpoints["authorize"]
+        # The endpoint may already carry a query (`?tenant=…`); add to it rather than start another.
+        separator = "&" if urlsplit(authorize).query else ("" if authorize.endswith("?") else "?")
+        response = RedirectResponse(f"{authorize}{separator}{urlencode(query)}", status_code=303)
         response.set_cookie(
             self._cookie_name(),
             browser,
@@ -625,14 +735,17 @@ class FhirConnect:
 
     async def _save_session(
         self,
-        key: str,
+        client: str,
+        sub: str,
         tokens: Dict[str, Any],
         previous: Dict[str, Any] | None,
         identity: str | None = None,
         tools: List[str] | None = None,
+        link_id: str | None = None,
     ) -> str:
         """Keep the user's FHIR tokens in the agent's session. A refresh response may omit
-        the refresh token and patient; the identity and tools carry over."""
+        the refresh token and patient; the identity, tools and link_id carry over. A new
+        consent passes a new `link_id`, so refreshes started before it are discarded."""
         previous = previous or {}
         access_token = str(tokens["access_token"])
         refresh_token = tokens.get("refresh_token") or previous.get("refresh_token")
@@ -641,20 +754,26 @@ class FhirConnect:
         now = time.time()
         # Refresh a little before expiry, but never sooner than halfway through a short-lived token.
         margin = min(REFRESH_MARGIN_SECONDS, expires_in / 2)
+        identity = identity or previous.get("identity")
         await self._sessions.put(
-            key,
+            _session_key(client, sub),
             {
                 "access_token": access_token,
                 "refresh_token": refresh_token,
                 "expires_at": now + expires_in,
                 "refresh_at": now + expires_in - margin,
                 "patient": tokens.get("patient") or previous.get("patient"),
-                "identity": identity or previous.get("identity"),
+                "identity": identity,
                 "tools": tools if tools is not None else previous.get("tools", []),
                 "scope": tokens.get("scope") or previous.get("scope"),
+                "link_id": link_id or previous.get("link_id") or secrets.token_urlsafe(16),
             },
             keep,
         )
+        if identity:
+            # Renewed with every save, so the agents page lists the agent for as long as
+            # its session lives (the index is kept at least as long as any session).
+            await self._index(identity, client, sub)
         return access_token
 
     async def _fhir(self) -> Dict[str, str]:
@@ -669,9 +788,9 @@ class FhirConnect:
                     raise FhirConnectError(str(ex)) from ex
                 if response.status_code != 200:
                     raise FhirConnectError(f"{discovery} answered HTTP {response.status_code}")
-                smart = response.json()
-                authorize = authorize or smart.get("authorization_endpoint")
-                token = token or smart.get("token_endpoint")
+                smart = _json_object(response, f"{discovery} did not return a JSON object")
+                authorize = authorize or _str_or_none(smart.get("authorization_endpoint"))
+                token = token or _str_or_none(smart.get("token_endpoint"))
             if not (authorize and token):
                 raise FhirConnectError("set FHIR_SERVER_AUTHORIZE_URL and FHIR_SERVER_TOKEN_URL")
             self._fhir_endpoints = {"authorize": str(authorize), "token": str(token)}
@@ -695,15 +814,46 @@ class FhirConnect:
         except httpx2.HTTPError as ex:
             raise FhirConnectError(str(ex)) from ex
         if response.status_code != 200:
+            code: str | None = None
             try:
                 body = response.json()
-                error = body.get("error") or "unknown_error"
-                if body.get("error_description"):
-                    error = f"{error}: {body['error_description']}"
             except ValueError:
-                error = "non-JSON error response"
-            raise FhirConnectError(f"token endpoint answered HTTP {response.status_code} ({error})")
-        tokens: Dict[str, Any] = response.json()
-        if not tokens.get("access_token"):
+                body = None
+            if isinstance(body, dict):
+                code = _str_or_none(body.get("error"))
+                detail = code or "unknown_error"
+                if description := _str_or_none(body.get("error_description")):
+                    detail = f"{detail}: {description}"
+            else:
+                detail = "malformed error response"
+            raise FhirConnectError(f"token endpoint answered HTTP {response.status_code} ({detail})", code)
+        tokens = _json_object(response, "token endpoint did not return a JSON object")
+        if not isinstance(tokens.get("access_token"), str) or not tokens["access_token"]:
             raise FhirConnectError("token endpoint returned no access_token")
+        for field in ("refresh_token", "id_token", "scope", "patient"):
+            if tokens.get(field) is not None and not isinstance(tokens[field], str):
+                raise FhirConnectError(f"token endpoint returned a malformed {field}")
+        expires_in = tokens.get("expires_in")
+        if expires_in is not None:
+            try:
+                if float(expires_in) <= 0 or isinstance(expires_in, bool):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise FhirConnectError("token endpoint returned a malformed expires_in") from None
         return tokens
+
+
+def _json_object(response: httpx2.Response, message: str) -> Dict[str, Any]:
+    """The response body as a JSON object, or FhirConnectError (an HTML maintenance page,
+    a JSON array, invalid JSON)."""
+    try:
+        body = response.json()
+    except ValueError:
+        raise FhirConnectError(message) from None
+    if not isinstance(body, dict):
+        raise FhirConnectError(message)
+    return body
+
+
+def _str_or_none(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None

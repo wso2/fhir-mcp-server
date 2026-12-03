@@ -33,8 +33,9 @@ from fhir_mcp_server.utils import (
     validate_inputs,
 )
 from fhir_mcp_server.auth import ScopeChallengeMiddleware, ToolScopeMiddleware, create_token_verifier, tool_scopes
-from fhir_mcp_server.backend_auth import BackendAuthError
-from fhir_mcp_server.fhir_connect import FhirConnect
+from fhir_mcp_server.backend_auth import BackendAuthError, fhir_tls
+from fhir_mcp_server.utils import MetadataUnauthorized
+from fhir_mcp_server.fhir_connect import FhirConnect, FhirTokenUnavailable
 from fhir_mcp_server.oauth import IDToken, ServerConfigs
 from fhir_mcp_server.oauth.types import ConfigurationError
 from fhirpy import AsyncFHIRClient
@@ -50,7 +51,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.routes import build_resource_metadata_url, create_protected_resource_routes
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, TransportSecuritySettings
 from mcp.shared.exceptions import UrlElicitationRequiredError
 from mcp_types import ElicitRequest, ElicitRequestURLParams, ElicitResult, InputRequiredResult
 from mcp_types.version import is_version_at_least
@@ -119,15 +120,26 @@ async def get_metadata_access_token() -> str | None:
     """
     try:
         return await get_backend_access_token()
-    except BackendAuthError:
+    except (BackendAuthError, FhirTokenUnavailable):
         return None
 
 
-async def get_async_fhir_client() -> AsyncFHIRClient:
-    """
-    Get an async FHIR client that authenticates with the backend credential.
-    Returns an AsyncFHIRClient instance.
-    """
+async def fetch_capability_statement() -> Dict[str, Any]:
+    """The FHIR server's CapabilityStatement. The agent's credential is sent when it has
+    one, for gateways that protect metadata too. If the FHIR server rejects it (401), the
+    metadata is public under SMART, so it is fetched again without a credential."""
+    verify = fhir_tls(configs)
+    token = await get_metadata_access_token()
+    try:
+        return await get_capability_statement(configs.metadata_url, token, verify)
+    except MetadataUnauthorized:
+        logger.info("The FHIR server rejected the agent's token for its metadata; reading it anonymously.")
+        return await get_capability_statement(configs.metadata_url, None, verify)
+
+
+async def get_fhir_client_and_token() -> tuple[AsyncFHIRClient, str | None]:
+    """An async FHIR client that authenticates with the backend credential, and that
+    credential, so a 401 can be tied to the token that received it."""
     client_kwargs: Dict = {
         "config": configs,
         "extra_headers": get_default_headers(),
@@ -135,7 +147,16 @@ async def get_async_fhir_client() -> AsyncFHIRClient:
     access_token: str | None = await get_backend_access_token()
     if access_token:
         client_kwargs["access_token"] = access_token
-    return await create_async_fhir_client(**client_kwargs)
+    return await create_async_fhir_client(**client_kwargs), access_token
+
+
+async def get_async_fhir_client() -> AsyncFHIRClient:
+    """
+    Get an async FHIR client that authenticates with the backend credential.
+    Returns an AsyncFHIRClient instance.
+    """
+    client, _ = await get_fhir_client_and_token()
+    return client
 
 
 T = TypeVar("T")
@@ -143,6 +164,17 @@ T = TypeVar("T")
 FHIR_UNAUTHORIZED_MESSAGE = (
     "The FHIR server did not accept the user's credential (HTTP 401). "
     "The user may need to sign in again."
+)
+FHIR_SIGN_IN_UNAVAILABLE_MESSAGE = (
+    "The agent is linked, but its FHIR sign-in could not be renewed just now (the FHIR server's "
+    "token endpoint did not answer). The link is kept. Try again in a minute."
+)
+FHIR_TOOL_REMOVED_MESSAGE = (
+    "The user no longer allows this agent to use '{tool}', so the request was not retried."
+)
+FHIR_OTHER_USER_MESSAGE = (
+    "This agent is linked to a different FHIR account than the user named by its access token. "
+    "Open the link and sign in as that user. Then retry the request."
 )
 FHIR_NO_SUBJECT_MESSAGE = (
     "The access token has no subject (`sub` claim), so the server cannot identify the agent "
@@ -154,34 +186,57 @@ FHIR_FORBIDDEN_MESSAGE = (
 )
 
 
-async def forget_backend_token() -> bool:
-    """Stop using the agent's FHIR access token after the FHIR server rejected it.
-    True if there was one to replace."""
+async def forget_backend_token(rejected: str | None) -> bool:
+    """Stop using the agent's FHIR access token after the FHIR server rejected it. Only
+    the rejected token is dropped: if another request already replaced it, the newer one
+    is kept. True if there was a session to retry with."""
     if not configs.fhir_sign_in:
         return False
     agent = _agent()
-    return bool(agent) and await fhir_connect.expire_token(*agent)
+    return bool(agent) and await fhir_connect.expire_token(*agent, access_token=rejected)
 
 
-async def call_fhir(operation: Callable[[AsyncFHIRClient], Awaitable[T]]) -> T:
+async def tool_still_allowed(tool: str) -> bool:
+    """Whether the agent may still use the tool (the user can remove it while a request runs)."""
+    if not configs.fhir_sign_in:
+        return True
+    agent = _agent()
+    return bool(agent) and await fhir_connect.allows(*agent, tool)
+
+
+async def call_fhir(operation: Callable[[AsyncFHIRClient], Awaitable[T]], tool: str | None = None) -> T:
     """Run a FHIR request with the backend credential.
 
     If the FHIR server rejects the token (401), for example because it revoked it when the
-    user signed in again, the token is refreshed and the request retried once. A refused
-    request (401 or 403) becomes an OperationOutcome that says so.
+    user signed in again, the token is refreshed and the request retried once, provided
+    the user still allows the agent `tool`. A refused request (401 or 403), or no usable
+    credential, becomes an OperationOutcome that says so.
     """
     try:
-        return await operation(await get_async_fhir_client())
+        client, used = await get_fhir_client_and_token()
+    except BackendAuthError:
+        # The link ended after the access check (revoked, or refresh refused): nothing was sent.
+        raise OperationOutcome(FHIR_UNAUTHORIZED_MESSAGE, code="login") from None
+    except FhirTokenUnavailable:
+        raise OperationOutcome(FHIR_SIGN_IN_UNAVAILABLE_MESSAGE, code="transient") from None
+    try:
+        return await operation(client)
     except AuthorizationError:
-        if not await forget_backend_token():
+        if not await forget_backend_token(used):
             raise OperationOutcome(FHIR_UNAUTHORIZED_MESSAGE, code="login") from None
         logger.info("The FHIR server rejected the agent's token; retrying once with a fresh one.")
     except ForbiddenError:
         raise OperationOutcome(FHIR_FORBIDDEN_MESSAGE, code="forbidden") from None
+    if tool and not await tool_still_allowed(tool):
+        # The retry is a new request: it needs the grant to still be there.
+        raise OperationOutcome(FHIR_TOOL_REMOVED_MESSAGE.format(tool=tool), code="forbidden")
     try:
-        return await operation(await get_async_fhir_client())
+        client, _ = await get_fhir_client_and_token()
+        return await operation(client)
     except (AuthorizationError, BackendAuthError):
         raise OperationOutcome(FHIR_UNAUTHORIZED_MESSAGE, code="login") from None
+    except FhirTokenUnavailable:
+        raise OperationOutcome(FHIR_SIGN_IN_UNAVAILABLE_MESSAGE, code="transient") from None
     except ForbiddenError:
         raise OperationOutcome(FHIR_FORBIDDEN_MESSAGE, code="forbidden") from None
 
@@ -226,10 +281,20 @@ async def check_tool_access(tool: str, ctx: Context) -> Dict[str, Any] | InputRe
         logger.warning("Refused a tool call: the MCP access token has no `sub` claim.")
         return await get_operation_outcome(code="forbidden", diagnostics=FHIR_NO_SUBJECT_MESSAGE)
     sub, client_id = access_token.subject, access_token.client_id
-    linked = await fhir_connect.user_token(sub, client_id) is not None
-    if linked and await fhir_connect.allows(sub, client_id, tool):
+    fhir_user = (access_token.claims or {}).get("fhirUser")
+    try:
+        linked = await fhir_connect.user_token(sub, client_id) is not None
+    except FhirTokenUnavailable:
+        return await get_operation_outcome(code="transient", diagnostics=FHIR_SIGN_IN_UNAVAILABLE_MESSAGE)
+    if linked and not await fhir_connect.matches_token_user(sub, client_id, fhir_user):
+        # The token names another FHIR user than the account linked: never use the linked
+        # account for it. The link below requires signing in as the token's user.
+        logger.warning("Refused a tool call: the token's fhirUser does not match the agent's linked account.")
+        message = FHIR_OTHER_USER_MESSAGE
+    elif linked and await fhir_connect.allows(sub, client_id, tool):
         return None
-    message = FHIR_TOOL_NOT_ALLOWED_MESSAGE.format(tool=tool) if linked else FHIR_CONNECT_MESSAGE
+    else:
+        message = FHIR_TOOL_NOT_ALLOWED_MESSAGE.format(tool=tool) if linked else FHIR_CONNECT_MESSAGE
 
     answer = (ctx.input_responses or {}).get(FHIR_CONNECT_INPUT)
     action = answer.action if isinstance(answer, ElicitResult) else (answer or {}).get("action") if isinstance(answer, dict) else None
@@ -240,7 +305,7 @@ async def check_tool_access(tool: str, ctx: Context) -> Dict[str, Any] | InputRe
         return await get_operation_outcome(code="login", diagnostics=FHIR_CONNECT_DECLINED_MESSAGE)
 
     link: str = await fhir_connect.connect_link(
-        sub, client_id, (access_token.claims or {}).get("fhirUser"), access_token.scopes, tool
+        sub, client_id, fhir_user, access_token.scopes, tool
     )
     capabilities = ctx.client_capabilities
     supports_url = bool(capabilities and capabilities.elicitation and capabilities.elicitation.url)
@@ -337,6 +402,8 @@ def build_http_app(mcp: MCPServer) -> Starlette:
                 resource_metadata_url=str(
                     build_resource_metadata_url(AnyHttpUrl(configs.effective_resource_url))
                 ),
+                # One limit for both checks: this middleware reads the body first.
+                max_body_size=configs.mcp_max_request_body_bytes or DEFAULT_MAX_REQUEST_BODY_SIZE,
             )
         )
         # Outermost, so the SDK's 401 challenge names the scope to request first: read
@@ -396,9 +463,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
             logger.debug(f"Invoked with resource_type='{type}'")
             if outcome := await validate_resource_type(type):
                 return outcome
-            data: Dict[str, Any] = await get_capability_statement(
-                configs.metadata_url, await get_metadata_access_token()
-            )
+            data: Dict[str, Any] = await fetch_capability_statement()
             for resource in data["rest"][0]["resource"]:
                 if resource.get("type") == type:
                     logger.info(
@@ -490,7 +555,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
                 return outcome
 
             async_resources: list[Any] = await call_fhir(
-                lambda client: client.resources(type).search(Raw(**searchParam)).fetch_raw()
+                lambda client: client.resources(type).search(Raw(**searchParam)).fetch_raw(), tool="search"
             )
             logger.debug("Async resources fetched: %s", async_resources)
             return filter_response_fields(async_resources, response_filter_fhirpaths)
@@ -508,7 +573,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
                 f"FHIR server returned an OperationOutcome error while searching the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return ex.resource if ex.resource.get("issue") else await get_operation_outcome_exception()
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR search operation for resource: '{type}'. Caused by, ",
@@ -591,7 +656,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
             bundle: dict = await call_fhir(
                 lambda client: client.resource(resource_type=type, id=id).execute(
                     operation=operation or "", method="GET", params=searchParam
-                )
+                ), tool="read"
             )
 
             entries = await extract_bundle_resources(bundle=bundle)
@@ -619,7 +684,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
                 f"FHIR server returned an OperationOutcome error while reading the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return ex.resource if ex.resource.get("issue") else await get_operation_outcome_exception()
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR read operation for resource: '{type}'. Caused by, ",
@@ -715,7 +780,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
                     operation=operation or "",
                     data={"resourceType": type, **payload},
                     params=searchParam,
-                )
+                ), tool="create"
             )
             return await extract_bundle_resources(bundle=bundle)
         except ValueError as ex:
@@ -732,7 +797,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
                 f"FHIR server returned an OperationOutcome error while creating the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return ex.resource if ex.resource.get("issue") else await get_operation_outcome_exception()
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR create operation for resource: '{type}'. Caused by, ",
@@ -829,7 +894,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
                     method="PUT",
                     data={"resourceType": type, **payload, "id": id},
                     params=searchParam,
-                )
+                ), tool="update"
             )
             return await extract_bundle_resources(bundle=bundle)
         except ValueError as ex:
@@ -846,7 +911,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
                 f"FHIR server returned an OperationOutcome error while updating the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return ex.resource if ex.resource.get("issue") else await get_operation_outcome_exception()
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR update operation for resource: '{type}'. Caused by, ",
@@ -926,7 +991,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
             bundle = await call_fhir(
                 lambda client: client.resource(resource_type=type, id=id).execute(
                     operation=operation or "", method="DELETE", params=searchParam
-                )
+                ), tool="delete"
             )
             if isinstance(bundle, Dict):
                 return await extract_bundle_resources(bundle=bundle)
@@ -949,7 +1014,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
                 f"FHIR server returned an OperationOutcome error while deleting the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return ex.resource if ex.resource.get("issue") else await get_operation_outcome_exception()
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR delete operation for resource: '{type}'. Caused by, ",
@@ -1001,7 +1066,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
             resource: Dict[str, Any] = await call_fhir(
                 lambda client: client.get(
                     resource_type_or_resource_or_ref=resource_type, id_or_ref=resource_id
-                )
+                ), tool="get_user"
             )
 
             # Build response with only available fields
@@ -1027,7 +1092,7 @@ def register_mcp_tools(mcp: MCPServer) -> None:
                 "FHIR server error occurred while reading user resource. Caused by, ",
                 exc_info=ex,
             )
-            return ex.resource.get("issue") or await get_operation_outcome_exception()
+            return ex.resource if ex.resource.get("issue") else await get_operation_outcome_exception()
 
         except Exception as ex:
             logger.exception(
@@ -1084,6 +1149,10 @@ def main(transport, log_level) -> None:
                 log_level=log_level.lower().replace("warn", "warning"),
             )
         else:
+            # SSE (legacy): the SDK's bearer authentication and the endpoint-wide read
+            # scope apply, but not the per-tool HTTP 403 `insufficient_scope` step-up, which
+            # is a Streamable HTTP feature (ToolScopeMiddleware). On SSE a tool called without
+            # its scope answers with a `forbidden` OperationOutcome (check_tool_scope).
             mcp.run(
                 transport=transport,
                 port=configs.mcp_port,

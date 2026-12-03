@@ -56,7 +56,7 @@ class TestIntegration:
             verifier = create_token_verifier(ServerConfigs(mcp_idp_issuer="https://idp.example.com/", _env_file=None))
 
             assert isinstance(verifier, JwksTokenVerifier)
-            assert verifier.issuer == "https://idp.example.com"
+            assert verifier.issuer == "https://idp.example.com/", "kept exactly: issuers compare exactly"
             assert verifier.resource == "http://localhost:8000/mcp"
 
     def test_tool_scopes_follow_configured_scope_names(self):
