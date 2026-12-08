@@ -14,9 +14,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import sys
 from fhir_mcp_server.server import main
 
 if __name__ == "__main__":
-    # Call the main function and exit with its return code
-    sys.exit(main())
+    # A Click command exits the process itself, with status 1 on a startup failure.
+    main()

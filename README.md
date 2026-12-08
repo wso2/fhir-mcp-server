@@ -6,9 +6,6 @@
 [![X](https://img.shields.io/twitter/follow/wso2.svg?style=social&label=Follow)](https://twitter.com/intent/follow?screen_name=wso2)
 [![Listed on Spark](https://spark.entire.vc/badges/listed.svg)](https://spark.entire.vc/assets/vb-fhir?utm_source=github&utm_medium=readme)
 [![Install via Spark](https://spark.entire.vc/badges/vb-fhir/install.svg)](https://spark.entire.vc/assets/vb-fhir?utm_source=github&utm_medium=readme)
-[![Listed on MCP ServerList](https://mcp-serverlist.com/api/badge/fhir-mcp-server-1)](https://mcp-serverlist.com/mcp/fhir-mcp-server-1)
-![PyPI Downloads](https://img.shields.io/pypi/dm/fhir-mcp-server)
-
 
 ## Table of Contents
 - [Model Context Protocol (MCP) Server for Fast Healthcare Interoperability Resources (FHIR) APIs](#model-context-protocol-mcp-server-for-fast-healthcare-interoperability-resources-fhir-apis)
@@ -33,7 +30,9 @@
   - [Configuration](#configuration)
     - [CLI Options](#cli-options)
     - [Environment Variables](#environment-variables)
+    - [Authorization](#authorization)
   - [Tools](#tools)
+  - [Developer Guide](#developer-guide)
   - [Development \& Testing](#development--testing)
     - [Installing Development Dependencies](#installing-development-dependencies)
     - [Running Tests](#running-tests)
@@ -61,7 +60,7 @@ https://github.com/user-attachments/assets/96b433f1-3e53-4564-8466-65ab48d521de
 
 - **MCP-compatible transport**: Serves FHIR via stdio, SSE, or streamable HTTP
 
-- **SMART-on-FHIR based authentication support**: Securely authenticate with FHIR servers and clients
+- **IdP-based authorization (MCP 2026-07-28)**: Acts as an OAuth resource server. Clients sign in with your identity provider (for example ThunderID, WSO2 Identity Server or Keycloak), and every request's token is checked for issuer, audience and the scope each tool needs
 
 - **Response Filtering using FHIRPath**: Filter resources and bundles returned by `read` and `search` operations using custom FHIRPath expressions to retrieve only the fields needed for the task, reducing payload sizes.
 
@@ -83,8 +82,8 @@ You can use the FHIR MCP Server by installing our Python package, or by cloning 
     
     To run the server, you must set `FHIR_SERVER_BASE_URL`.
 
-    * **To enable authorization:** Set `FHIR_SERVER_BASE_URL`, `FHIR_SERVER_CLIENT_ID`, `FHIR_SERVER_CLIENT_SECRET`, and `FHIR_SERVER_SCOPES`. Authorization is enabled by default.
-    * **To disable authorization:** Set `FHIR_SERVER_DISABLE_AUTHORIZATION` to `True`.
+    * **Authorization (default):** Set `FHIR_MCP_IDP_ISSUER` to your identity provider's issuer URL. Clients sign in with the IdP, and the server validates their tokens. See [Authorization](#authorization).
+    * **Local development without sign-in:** Set `FHIR_MCP_AUTH_MODE` to `disabled`.
 
     By default, the MCP server runs on **[http://localhost:8000](http://localhost:8000)**, and you can customize the host and port using `FHIR_MCP_HOST` and `FHIR_MCP_PORT`.
 
@@ -93,9 +92,7 @@ You can use the FHIR MCP Server by installing our Python package, or by cloning 
 
     ```bash 
     export FHIR_SERVER_BASE_URL=""
-    export FHIR_SERVER_CLIENT_ID=""
-    export FHIR_SERVER_CLIENT_SECRET=""
-    export FHIR_SERVER_SCOPES=""
+    export FHIR_MCP_IDP_ISSUER=""
 
     export FHIR_MCP_HOST="localhost"
     export FHIR_MCP_PORT="8000"
@@ -145,7 +142,7 @@ You can use the FHIR MCP Server by installing our Python package, or by cloning 
 
 You can run the MCP server using Docker for a consistent, isolated environment. 
 
->Note on **Authorization**: When running the MCP server **locally** via Docker or Docker Compose, authorization should be disabled by setting the environment variable, `FHIR_SERVER_DISABLE_AUTHORIZATION=True` . This would be fixed in the future releases.
+>Note on **Authorization**: For a local Docker or Docker Compose run without an identity provider, set `FHIR_MCP_AUTH_MODE=disabled`. Otherwise set `FHIR_MCP_IDP_ISSUER` (see [Authorization](#authorization)); from inside a container, use an IdP address the container can reach, such as `host.docker.internal`.
 
 1. Build the Docker Image or pull the docker image from the container registry:
 
@@ -234,7 +231,7 @@ To use a different FHIR server, run the FHIR MCP server container with `FHIR_SER
 
    ```bash
    docker build -t fhir-mcp-server .
-   docker run -d --name fhir-mcp-server-hapi --network fhir-network -p 127.0.0.1:8000:8000      -e FHIR_SERVER_BASE_URL=http://hapi-fhir-server:8080/fhir      -e FHIR_MCP_HOST=0.0.0.0      -e FHIR_SERVER_DISABLE_AUTHORIZATION=True      fhir-mcp-server
+   docker run -d --name fhir-mcp-server-hapi --network fhir-network -p 127.0.0.1:8000:8000      -e FHIR_SERVER_BASE_URL=http://hapi-fhir-server:8080/fhir      -e FHIR_MCP_HOST=0.0.0.0      -e FHIR_MCP_AUTH_MODE=disabled      fhir-mcp-server
    ```
 
    The FHIR MCP server listens on http://localhost:8000.
@@ -290,7 +287,7 @@ Add the following JSON block to your MCP configuration file in VS Code (> V1.104
             "stdio"
         ],
         "env": {
-            "FHIR_SERVER_ACCESS_TOKEN": "Your FHIR Access Token"
+            "FHIR_SERVER_BASE_URL": "https://hapi.fhir.org/baseR4"
         }
     }
 }
@@ -355,7 +352,7 @@ Add the following JSON block to your Claude Desktop settings to connect to your 
                 "stdio"
             ],
             "env": {
-                "FHIR_SERVER_ACCESS_TOKEN": "Your FHIR Access Token"
+                "FHIR_SERVER_BASE_URL": "https://hapi.fhir.org/baseR4"
             }
         }
     }
@@ -454,18 +451,101 @@ uv run fhir-mcp-server --help
 - `FHIR_MCP_SERVER_URL`: If set, this value will be used as the server's base URL instead of generating it from host and port. Useful for custom URL configurations or when behind a proxy.
 - `FHIR_MCP_REQUEST_TIMEOUT`: Timeout duration in seconds for requests from the MCP server to the FHIR server (default: `30`).
 
-**MCP Server OAuth2 with FHIR server Configuration (MCP Client ↔ MCP Server):**
-These variables configure the MCP client's secure connection to the MCP server, using the OAuth2 authorization code grant flow with a FHIR server.
+- `FHIR_MCP_ALLOWED_HOSTS` / `FHIR_MCP_ALLOWED_ORIGINS`: Space- or comma-separated `Host` and `Origin` header values to accept on HTTP transports. Set these when the server is reachable by a hostname other than `localhost`, so DNS-rebinding protection lets your clients through. Origins apply only together with hosts: setting `FHIR_MCP_ALLOWED_ORIGINS` without `FHIR_MCP_ALLOWED_HOSTS` stops startup.
+- `FHIR_MCP_MAX_REQUEST_BODY_BYTES`: Largest request body accepted (SDK default: 4 MiB). Raise it if you create or update large FHIR resources.
 
-- `FHIR_SERVER_CLIENT_ID`: The OAuth2 client ID used to authorize MCP clients with the FHIR server.
-- `FHIR_SERVER_DISABLE_AUTHORIZATION`: If set to `True`, disables authorization checks on the MCP server, allowing connections to publicly accessible FHIR servers.
-- `FHIR_SERVER_CLIENT_SECRET`: The client secret corresponding to the FHIR client ID. Used during token exchange.
+**MCP Authorization (MCP Client ↔ MCP Server):**
+The MCP server is an OAuth 2.1 resource server. Tokens are issued by your identity provider (IdP); the server only validates them. See [Authorization](#authorization).
+
+- `FHIR_MCP_AUTH_MODE`: `resource_server` (default) or `disabled` (local development only; anyone who can reach the server can call every tool). The `stdio` transport never uses this flow.
+- `FHIR_MCP_IDP_ISSUER`: The IdP's issuer URL, exactly as it appears in its tokens' `iss` claim (e.g., `https://localhost:8090`). Required in `resource_server` mode.
+- `FHIR_MCP_IDP_CA_CERT`: Path to a CA certificate for an IdP with a self-signed TLS certificate (local development).
+- `FHIR_MCP_RESOURCE_URL`: The canonical URL of the MCP endpoint. Tokens must carry it as their audience (`aud`). Defaults to `FHIR_MCP_SERVER_URL` (or `http://<host>:<port>`) followed by `/mcp`.
+- `FHIR_MCP_JWKS_URI`: Overrides the JWKS URL discovered from the IdP. Tokens are validated as JWTs against the IdP's published keys.
+- `FHIR_MCP_READ_SCOPE` / `FHIR_MCP_WRITE_SCOPE` / `FHIR_MCP_DELETE_SCOPE`: Scope names required by the read tools (`get_capabilities`, `search`, `read`, `get_user`), the write tools (`create`, `update`) and `delete`. Defaults: `fhir-read`, `fhir-write`, `fhir-delete`.
+
+**FHIR Server Configuration (MCP Server ↔ FHIR Server):**
 - `FHIR_SERVER_BASE_URL`: The base URL of the FHIR server (e.g., `https://hapi.fhir.org/baseR4`). This is used to generate tool URIs and to route FHIR requests.
-- `FHIR_SERVER_SCOPES`: A space-separated list of OAuth2 scopes to request from the FHIR authorization server (e.g., `user/Patient.read user/Observation.read`). Add `fhirUser openid` to enable retrieval of user context for the `get_user` tool. If these two scopes are not configured, the `get_user` tool returns an empty result because the ID token lacks the user's FHIR resource reference.
-- `FHIR_SERVER_ACCESS_TOKEN`: The access token to use for authenticating requests to the FHIR server. If this variable is set, the server will bypass the OAuth2 authorization flow and use this token directly for all requests.
+- `FHIR_SERVER_CLIENT_ID` / `FHIR_SERVER_CLIENT_SECRET`: The FHIR server's user-facing app (for example an Epic app) that users sign in with when they link an agent. Leave the client ID empty for a FHIR server that needs no credential. Leave the secret empty for a public app. See [Linking agents](#linking-agents).
+- `FHIR_SERVER_SCOPES`: Scopes requested at the FHIR server sign-in; must include `openid fhirUser` (checked at startup). The server identifies who signed in only from the ID token's `fhirUser` claim, never from the SMART `patient` context, which names the selected patient rather than the person signing in; a sign-in without `fhirUser` is refused.
+- `FHIR_SERVER_AUTHORIZE_URL` / `FHIR_SERVER_TOKEN_URL`: Override the endpoints from `<FHIR_SERVER_BASE_URL>/.well-known/smart-configuration`.
+- `FHIR_SERVER_CA_CERT`: Extra CA certificate for the FHIR server and its token endpoints.
 
-> [!NOTE]
-> `FHIR_SERVER_ACCESS_TOKEN` is intended for local `stdio` mode deployments only, as a convenience to bypass interactive OAuth authentication. Do not use this variable when the MCP server is exposed over a network or the public internet.
+For local development without any sign-in, set `FHIR_MCP_AUTH_MODE=disabled` and leave `FHIR_SERVER_CLIENT_ID` empty.
+
+**Upgrading from earlier versions:** `FHIR_SERVER_ACCESS_TOKEN` and `FHIR_SERVER_DISABLE_AUTHORIZATION` were removed. The server refuses to start while either is set (in the environment or `.env`), so it never silently sends FHIR requests without the credential you configured.
+- Instead of `FHIR_SERVER_ACCESS_TOKEN`: set `FHIR_SERVER_CLIENT_ID` (with `FHIR_SERVER_CLIENT_SECRET` and `FHIR_SERVER_SCOPES`) so each user signs in at the FHIR server for the agent they link, or leave `FHIR_SERVER_CLIENT_ID` unset for a FHIR server that needs no credential.
+- Instead of `FHIR_SERVER_DISABLE_AUTHORIZATION=true`: set `FHIR_MCP_AUTH_MODE=disabled` (local development only).
+
+### Authorization
+
+The server follows the [MCP 2026-07-28 authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization):
+
+1. A client calls `/mcp` without a token and receives `401` with a `WWW-Authenticate` header pointing to `/.well-known/oauth-protected-resource/mcp`. The challenge asks only for the read scope (least privilege); the metadata's `scopes_supported` lists the write and delete scopes too.
+2. That metadata names your IdP. The client signs the user in there (authorization code with PKCE) and asks for a token for the MCP endpoint.
+3. The client calls `/mcp` with `Authorization: Bearer <token>`. The server checks the signature, the issuer, the audience, the expiry and the tool's scope.
+4. A token without a tool's scope gets `403` with `error="insufficient_scope"` and the scope it needs, so the client can ask the user for more access. This per-tool `403` is a Streamable HTTP feature; on the legacy SSE transport such a call returns a `forbidden` OperationOutcome instead.
+
+To set up an IdP:
+- Register the MCP server as a resource server (API) whose identifier is `FHIR_MCP_RESOURCE_URL`, e.g. `http://localhost:8000/mcp`.
+- Define the read, write and delete permissions (scopes) and grant them to users through roles.
+- Register each MCP client (MCP Inspector, Claude, VS Code) with its redirect URI, or enable Client ID Metadata Documents or Dynamic Client Registration if your IdP supports them.
+- To let `get_user` find the signed-in user's FHIR record, add a `fhirUser` claim (e.g. `Patient/123` or `Practitioner/456`) to the access token.
+
+#### Linking agents
+
+An agent is an MCP client that acts on its own, for example one Claude Code instance. Register it at your IdP with its own credentials (in ThunderID, as an Agent, with a client secret or a private key JWT) and give it the read, write and delete scopes it may ever use through roles. It calls the MCP server with a client credentials token, which names only the agent.
+
+The user the agent acts for links it once:
+
+1. The first time a tool needs the FHIR server, the server sends a link (URL-mode elicitation; an `InputRequiredResult` on 2026-07-28 clients).
+2. The link opens the server's consent page. The user chooses which tools the agent may use. Only tools within the agent's token scopes are offered; `get_capabilities` is always allowed, as it reads only the server's metadata.
+3. The user signs in at the FHIR server (for example Epic) and accepts its consent screen.
+4. The server keeps the user's FHIR tokens and the chosen tools in the agent's session. They never reach the agent. Later calls use them, refreshing the FHIR token when needed.
+
+Each agent acts for one user. A tool the user did not allow gets the link again, so the user can add it. Changing the tools needs the same FHIR account to sign in again, so neither the agent nor anyone else can widen its access or attach another account. A short-lived cookie ties the FHIR sign-in to the browser that opened the link, and the consent form only accepts submissions from the consent page itself (a CSRF token in a `SameSite=Strict` cookie, plus an `Origin` / `Sec-Fetch-Site` check). If the MCP token does carry a `fhirUser` claim (a user's own token), the FHIR sign-in must name the same person.
+
+> [!WARNING]
+> **The first link of a client credentials agent is trust on first use.** Its token names only the agent, so the server cannot tell who the agent's user should be: whoever opens the link and completes the FHIR sign-in becomes that user. Someone who controls an agent could send its link to another person, and if that person signs in, the agent can then read their records. The consent page warns about this for unlinked agents, showing the agent's client ID and the IdP it is registered at, but cannot prevent it.
+>
+> - **Register one agent per person.** Each IdP client registration must belong to a single human who keeps its credentials. Never share one registration across users (for example a hosted chatbot or a team agent): everyone using it would act as whoever linked it first and could read that person's records.
+> - **Only open a link your own agent just gave you.** Close a consent link someone sent you.
+> - **To remove the risk**, give the agent's token a `fhirUser` claim at the IdP (the user it is for, for example `Patient/123`). The FHIR sign-in must then match it, so a link opened by anyone else is refused.
+
+Users see and revoke their linked agents at `<server URL>/connect/agents`, after signing in at the FHIR server.
+
+Agent sessions are kept in the server's memory: nothing is written to disk, a restart forgets every session (users link their agents again), and server replicas do not share them.
+
+In Epic on FHIR, register a patient-facing R4 app with redirect URI `<server URL>/connect/fhir/callback`, the FHIR APIs your tools need, and refresh tokens enabled (without them users link again when the token expires). Make it a confidential client with a sandbox secret (**Generate Secret**, then **Store Hash**, then save) and set `FHIR_SERVER_CLIENT_SECRET`. Leave **Can Register Dynamic Clients** off.
+
+```env
+FHIR_MCP_IDP_ISSUER="https://localhost:8090"
+FHIR_MCP_RESOURCE_URL="http://localhost:8000/mcp"
+FHIR_MCP_IDP_CA_CERT="./thunderid.cert"
+
+FHIR_SERVER_BASE_URL="https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4"
+FHIR_SERVER_CLIENT_ID="<Epic client ID>"
+FHIR_SERVER_CLIENT_SECRET="<Epic client secret>"
+FHIR_SERVER_SCOPES="openid fhirUser patient/Patient.read patient/Observation.read"
+```
+
+#### Connecting an agent
+
+The agent gets its own token with client credentials and gets a new one when it expires (the server answers 401). How depends on the client; [examples/agents](examples/agents) has both of these. Put the agent's settings in `~/.fhir-agent/agent.json`, outside any repository, starting from [agent.example.json](examples/agents/agent.example.json).
+
+- **An agent on the MCP Python SDK**: the SDK's `ClientCredentialsOAuthProvider` (or `PrivateKeyJWTOAuthProvider`, for a key instead of a secret) discovers the IdP from the server's metadata and renews the token itself. See [fhir_agent.py](examples/agents/fhir_agent.py):
+
+  ```bash
+  python examples/agents/fhir_agent.py
+  ```
+
+- **Claude Code**: its MCP OAuth signs a user in through the browser and has no client credentials grant, so a `headersHelper` gets the token instead. Claude Code runs it on every connection and again after a 401. See [token_helper.py](examples/agents/token_helper.py), then add the server for your user:
+
+  ```bash
+  claude mcp add-json -s user fhir-agent '{"type":"http","url":"http://localhost:8000/mcp","headersHelper":"python /absolute/path/to/examples/agents/token_helper.py"}'
+  ```
+
+The first tool call answers with the consent link. VS Code and Claude Desktop sign users in through the browser only, so they cannot act as agents.
 
 ## Tools
 
@@ -504,6 +584,184 @@ These variables configure the MCP client's secure connection to the MCP server, 
     - `operation`: The name of a custom FHIR operation or extended query defined for the resource (e.g., "$expand").
 
 - `get_user`: Retrieves the currently authenticated user's FHIR resource (for example the linked `Patient` resource) and returns a concise profile containing available demographic fields such as `id`, `name`, and `birthDate`.
+
+## Developer Guide
+
+This guide takes you from a fresh clone to an agent reading Epic sandbox data through the MCP server, then through the automated tests. It uses ThunderID as the identity provider (IdP); any IdP that issues JWT access tokens for a resource works the same way.
+
+What you will run:
+
+```text
+Agent (MCP client) ──client credentials──▶ ThunderID (IdP, :8090)
+      │  Bearer agent token (aud = /mcp)
+      ▼
+FHIR MCP server (:8000) ──user's Epic token──▶ Epic FHIR API
+      ▲
+User's browser: consent page on the MCP server, then sign-in at Epic (once per agent)
+```
+
+### 1. Prerequisites
+
+- Python 3.12 or later and [uv](https://github.com/astral-sh/uv)
+- Git
+- [ThunderID](https://github.com/thunder-id/thunderid) running locally at `https://localhost:8090` (only for steps 4 onwards)
+- An [Epic on FHIR](https://fhir.epic.com/) developer account (only for steps 5 onwards)
+- Node.js, to run the [MCP Inspector](#mcp-inspector) (optional)
+
+### 2. Get the code and install
+
+```bash
+git clone https://github.com/wso2/fhir-mcp-server.git
+cd fhir-mcp-server
+uv sync --extra test
+cp .env.example .env
+```
+
+`uv sync --extra test` creates `.venv` with the server and the test dependencies. Prefix commands with `uv run`, or activate `.venv` first.
+
+### 3. Smoke test without sign-in
+
+Check that the server runs before adding an IdP. In `.env`, point it at the public HAPI server and turn authorization off:
+
+```env
+FHIR_MCP_AUTH_MODE="disabled"
+FHIR_SERVER_BASE_URL="https://hapi.fhir.org/baseR4"
+FHIR_SERVER_CLIENT_ID=""
+```
+
+```bash
+uv run fhir-mcp-server --log-level DEBUG
+```
+
+Open the MCP Inspector (`npx -y @modelcontextprotocol/inspector`), connect with transport **Streamable HTTP** and URL `http://localhost:8000/mcp`, and call `get_capabilities` with `{"type": "Patient"}`, then `search` with `{"type": "Patient", "searchParam": {"family": "Smith"}}`.
+
+Anyone who can reach the server can call every tool in this mode, so use it only on your own machine.
+
+### 4. Set up the identity provider (ThunderID)
+
+In the ThunderID console:
+
+1. **Resource server for the MCP server.** Identifier `http://localhost:8000/mcp` (this must equal `FHIR_MCP_RESOURCE_URL`). Add three permissions: `fhir_read`, `fhir_write` and `fhir_delete`. They must match `FHIR_MCP_READ_SCOPE`, `FHIR_MCP_WRITE_SCOPE` and `FHIR_MCP_DELETE_SCOPE`.
+2. **Role.** Create a role that grants the permissions your agents may use, for example `fhir_read` and `fhir_write`.
+3. **Agent.** Register the agent as an Agent with the client credentials grant and a client secret (or a private key JWT), and assign it the role. Note its client ID and secret.
+4. **Certificate.** A local ThunderID uses a self-signed certificate at `<ThunderID>/server/config/certs/server.cert`. The MCP server and the agent both need its path.
+
+The agent's token names only the agent. The scopes it receives cap which tools a user can later allow it.
+
+### 5. Register the Epic app
+
+On [fhir.epic.com](https://fhir.epic.com/), create a patient-facing R4 app:
+
+- **Redirect URI:** `http://localhost:8000/connect/fhir/callback`
+- **Incoming APIs:** the FHIR APIs your tools need, for example Patient.Read, Patient.Search, Condition.Read, Condition.Search, Observation.Read and Observation.Search (R4)
+- **Refresh tokens:** enabled
+- **Confidential client:** with a sandbox secret (**Generate Secret**, then **Store Hash**, then save)
+- **Can Register Dynamic Clients:** off
+
+A new Epic app can take a while before the sandbox accepts it. To sign in, use one of the sandbox test patients listed in Epic's documentation.
+
+### 6. Configure the server
+
+Set these in `.env`. Keep secrets out of version control: `.env` is git-ignored.
+
+```env
+FHIR_MCP_AUTH_MODE="resource_server"
+FHIR_MCP_IDP_ISSUER="https://localhost:8090"
+FHIR_MCP_IDP_CA_CERT="<ThunderID>/server/config/certs/server.cert"
+FHIR_MCP_RESOURCE_URL="http://localhost:8000/mcp"
+FHIR_MCP_READ_SCOPE="fhir_read"
+FHIR_MCP_WRITE_SCOPE="fhir_write"
+FHIR_MCP_DELETE_SCOPE="fhir_delete"
+
+FHIR_SERVER_BASE_URL="https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4"
+FHIR_SERVER_CLIENT_ID="<Epic client ID>"
+FHIR_SERVER_CLIENT_SECRET="<Epic client secret>"
+FHIR_SERVER_SCOPES="openid fhirUser offline_access patient/Patient.read patient/Condition.read patient/Observation.read"
+```
+
+The server checks these at startup and refuses to start with a clear message if one is missing or inconsistent (for example `FHIR_SERVER_CLIENT_ID` without `resource_server`, or scopes without `openid`).
+
+### 7. Run the server and check discovery
+
+```bash
+uv run fhir-mcp-server --log-level DEBUG
+```
+
+In another terminal, check that the server asks for a token and names your IdP:
+
+```bash
+curl -i -X POST http://localhost:8000/mcp -H "Content-Type: application/json" -d "{}"
+```
+
+Expect `401 Unauthorized` with `WWW-Authenticate: Bearer ... resource_metadata="http://localhost:8000/.well-known/oauth-protected-resource/mcp", scope="fhir_read"` (only the read scope: write and delete are asked for when a tool needs them).
+
+```bash
+curl http://localhost:8000/.well-known/oauth-protected-resource/mcp
+```
+
+Expect `"authorization_servers": ["https://localhost:8090"]`.
+
+### 8. Connect an agent and link it
+
+Create `~/.fhir-agent/agent.json` from [agent.example.json](examples/agents/agent.example.json), with the agent's client ID and secret from step 4 and `"ca_cert"` set to the ThunderID certificate. The example's `"scope"` uses the server's default scope names; with this guide's names set `"scope": "fhir_read fhir_write"` (the scopes must match `FHIR_MCP_*_SCOPE`). Keep this file outside any repository.
+
+Run the example agent:
+
+```bash
+uv run python examples/agents/fhir_agent.py search '{"type": "Patient", "searchParam": {"_id": "<patient id>"}}'
+```
+
+1. The agent gets its token from ThunderID and calls the tool.
+2. Because no user has linked this agent yet, the server answers with a link, which the agent prints.
+3. Open the link in a browser. The consent page lists the tools the agent's scopes allow. Choose the ones it may use.
+4. Sign in at Epic as a sandbox patient and approve the app.
+5. Back in the terminal, press Enter. The agent retries the call and prints the result.
+
+Later calls use the linked session without the browser. For an interactive session, run the agent without arguments and type calls such as `read {"type": "Patient", "id": "<patient id>"}`.
+
+To use Claude Code as the agent instead, add the server with the [token helper](examples/agents/token_helper.py) as shown in [Connecting an agent](#connecting-an-agent).
+
+### 9. Try the authorization rules
+
+| Try this | Expected |
+|---|---|
+| Call a tool without a token (step 7) | `401` with `resource_metadata` and `scope` |
+| Call `delete` with an agent whose role lacks `fhir_delete` | `403` with `error="insufficient_scope", scope="fhir_delete"` |
+| Call a tool the user did not allow on the consent page | The consent link again; allow the tool and sign in again with the same Epic account |
+| Change a linked agent's tools, then sign in at Epic with a different account | Refused: changing tools needs the same account, as each agent acts for one user |
+| Open the consent link's Epic sign-in in another browser | `403`: the sign-in is tied to the browser that opened the link |
+| Read another patient's record | An `OperationOutcome` with `code="forbidden"` from Epic |
+| Open `http://localhost:8000/connect/agents` and revoke the agent | The next call answers with the consent link |
+| Restart the server | Sessions are kept in memory, so the next call answers with the consent link |
+
+### 10. Run the automated tests
+
+| Suite | Command | Needs |
+|---|---|---|
+| Unit | `uv run pytest tests/unit` | Nothing |
+| Integration | `uv run pytest tests/integration` | Nothing: the server runs over HTTP against local stubs of the IdP, Epic's sign-in and a FHIR server |
+| End to end | `uv run pytest tests/e2e` | Internet access: runs against the public HAPI server |
+| Everything, with coverage | `uv run python run_tests.py` | Internet access, for the end-to-end tests |
+
+The integration suite covers the MCP login (401, metadata, audience, scopes), agent linking (consent, browser binding, one agent one user, revoke, refresh and retry), both protocol versions, and every tool's request and schema. After an intended change to a tool's schema, update the snapshot:
+
+```bash
+UPDATE_TOOL_SNAPSHOT=1 uv run pytest tests/integration/test_tool_schemas.py
+```
+
+See [tests/README.md](tests/README.md) for the layout of the test suite.
+
+### Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| Server log: `IdP metadata issuer ... does not match FHIR_MCP_IDP_ISSUER` | `FHIR_MCP_IDP_ISSUER` must equal the IdP's issuer exactly, including scheme and port |
+| `SSL: CERTIFICATE_VERIFY_FAILED` when the server or agent calls ThunderID | Set `FHIR_MCP_IDP_CA_CERT` (server) and `ca_cert` in `agent.json` (agent) to ThunderID's certificate |
+| Every call gets `401`, and the log says the audience is wrong | The token was not issued for `FHIR_MCP_RESOURCE_URL`. Check the resource server's identifier at the IdP and the agent's `resource` |
+| `403 insufficient_scope` on every tool | The scope names at the IdP differ from `FHIR_MCP_*_SCOPE`, or the agent's role lacks them |
+| Epic shows an error about the redirect URI | The Epic app's redirect URI must be exactly `<server URL>/connect/fhir/callback` |
+| Users must link again after an hour | Refresh tokens are off in the Epic app, or `offline_access` is missing from `FHIR_SERVER_SCOPES` |
+| `OperationOutcome` with `code="forbidden"` | Epic refused the request: the app lacks that API, or the data belongs to another patient |
 
 ## Development & Testing
 
