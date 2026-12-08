@@ -157,6 +157,18 @@ async def test_refresh_keeps_the_agent_on_its_users_agents_page(connect, monkeyp
     assert await connect._linked("Patient/1") == [{"client": "agent", "sub": "agent"}]
 
 
+async def test_rejected_token_is_not_reused_when_the_refresh_fails_for_now(connect, monkeypatch):
+    """After FHIR rejected the token, a passing refresh failure must not hand the same token
+    out again (the retry would fail with a 401 and ask the user to sign in)."""
+    _token_endpoint(monkeypatch, lambda request: httpx2.Response(503, text="maintenance"))
+    await connect._sessions.put(_session_key("agent", "agent"), _record(refresh_at=time.time() + 600), 3600)
+
+    assert await connect.expire_token("agent", "agent", access_token="old") is True
+    with pytest.raises(FhirTokenUnavailable):
+        await connect.user_token("agent", "agent")
+    assert await connect.session("agent", "agent") is not None, "the link is kept"
+
+
 async def test_expire_token_keeps_a_newer_token(connect):
     await connect._sessions.put(_session_key("agent", "agent"), _record(access_token="newer", refresh_at=1e12), 3600)
 
@@ -211,17 +223,31 @@ async def test_authorize_url_keeps_its_own_query(connect):
         httpx2.Response(200, json=["not", "an", "object"]),
         httpx2.Response(200, json={"access_token": ""}),
         httpx2.Response(200, json={"access_token": "t", "expires_in": "soon"}),
+        httpx2.Response(200, json={"access_token": "t", "expires_in": "NaN"}),
+        httpx2.Response(200, content=b'{"access_token": "t", "expires_in": NaN}'),
+        httpx2.Response(200, content=b'{"access_token": "t", "expires_in": Infinity}'),
+        httpx2.Response(200, json={"access_token": "t", "expires_in": 0}),
+        httpx2.Response(200, json={"access_token": "t", "expires_in": True}),
         httpx2.Response(200, json={"access_token": "t", "refresh_token": 42}),
         httpx2.Response(400, json=["error"]),
         httpx2.Response(400, text="Bad Request"),
     ],
-    ids=["html", "array", "empty-token", "bad-expires-in", "bad-refresh-token", "array-error", "text-error"],
+    ids=["html", "array", "empty-token", "bad-expires-in", "nan-string", "nan", "infinity", "zero",
+         "boolean", "bad-refresh-token", "array-error", "text-error"],
 )
 async def test_malformed_token_responses_are_controlled_errors(connect, monkeypatch, response):
     _token_endpoint(monkeypatch, lambda request: response)
 
     with pytest.raises(FhirConnectError):
         await connect._fhir_token_request({"grant_type": "refresh_token", "refresh_token": "r1"})
+
+
+@pytest.mark.parametrize("lifetime", [3600, 1.5, "3600"], ids=["int", "float", "string"])
+async def test_ordinary_token_lifetimes_are_accepted(connect, monkeypatch, lifetime):
+    _token_endpoint(monkeypatch, lambda request: httpx2.Response(200, json={"access_token": "t", "expires_in": lifetime}))
+
+    tokens = await connect._fhir_token_request({"grant_type": "refresh_token", "refresh_token": "r1"})
+    assert tokens["access_token"] == "t"
 
 
 async def test_token_error_keeps_the_oauth_error_code(connect, monkeypatch):

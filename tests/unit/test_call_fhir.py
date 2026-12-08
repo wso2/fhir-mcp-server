@@ -150,14 +150,21 @@ async def test_refresh_unavailable_reports_a_transient_error(setup, monkeypatch)
     assert error.value.resource["issue"][0]["code"] == "transient"
 
 
+def grant_removed_after(checks: int) -> Any:
+    """`allows` that answers yes `checks` times, then no: the user removed the tool."""
+    seen: List[int] = []
+
+    async def allows(sub: str, client_id: str, tool: str) -> bool:
+        seen.append(1)
+        return len(seen) <= checks
+
+    return allows
+
+
 async def test_no_retry_after_the_tool_was_removed(setup, monkeypatch):
     """The user removed the tool while the first attempt was in flight: the retry is a new
     request, so it needs the grant to still be there."""
-
-    async def not_allowed(sub: str, client_id: str, tool: str) -> bool:
-        return False
-
-    monkeypatch.setattr(server_module.fhir_connect, "allows", not_allowed)
+    monkeypatch.setattr(server_module.fhir_connect, "allows", grant_removed_after(1))
     operation = failing(AuthorizationError(""))
 
     with pytest.raises(OperationOutcome) as error:
@@ -165,3 +172,37 @@ async def test_no_retry_after_the_tool_was_removed(setup, monkeypatch):
     issue = error.value.resource["issue"][0]
     assert issue["code"] == "forbidden" and "'read'" in issue["diagnostics"]
     assert len(operation.calls) == 1, "not retried"
+
+
+async def test_grant_is_checked_after_the_retry_credential_is_obtained(setup, monkeypatch):
+    """Getting the retry's credential can wait on a refresh, during which the user may
+    re-consent without the tool: the grant is checked after that wait, before sending."""
+    monkeypatch.setattr(server_module.fhir_connect, "allows", grant_removed_after(1))
+    order: List[str] = []
+
+    async def client_then_record() -> tuple[object, str]:
+        order.append("credential")
+        return object(), "fhir-token-1"
+
+    real_allowed = server_module.tool_still_allowed
+
+    async def allowed_then_record(tool: str) -> bool:
+        order.append("grant")
+        return await real_allowed(tool)
+
+    monkeypatch.setattr(server_module, "get_fhir_client_and_token", client_then_record)
+    monkeypatch.setattr(server_module, "tool_still_allowed", allowed_then_record)
+
+    with pytest.raises(OperationOutcome):
+        await server_module.call_fhir(failing(AuthorizationError("")), tool="read")
+    assert order == ["credential", "grant", "credential", "grant"]
+
+
+async def test_tool_removed_while_waiting_for_the_first_credential_sends_nothing(setup, monkeypatch):
+    monkeypatch.setattr(server_module.fhir_connect, "allows", grant_removed_after(0))
+    operation = failing()
+
+    with pytest.raises(OperationOutcome) as error:
+        await server_module.call_fhir(operation, tool="read")
+    assert error.value.resource["issue"][0]["code"] == "forbidden"
+    assert operation.calls == [], "nothing was sent"

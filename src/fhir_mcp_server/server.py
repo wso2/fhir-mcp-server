@@ -212,6 +212,12 @@ async def call_fhir(operation: Callable[[AsyncFHIRClient], Awaitable[T]], tool: 
     the user still allows the agent `tool`. A refused request (401 or 403), or no usable
     credential, becomes an OperationOutcome that says so.
     """
+    async def ensure_still_allowed() -> None:
+        # Checked once the credential is in hand, right before the request: getting it can
+        # wait on a refresh, during which the user may re-consent without this tool.
+        if tool and not await tool_still_allowed(tool):
+            raise OperationOutcome(FHIR_TOOL_REMOVED_MESSAGE.format(tool=tool), code="forbidden")
+
     try:
         client, used = await get_fhir_client_and_token()
     except BackendAuthError:
@@ -219,6 +225,7 @@ async def call_fhir(operation: Callable[[AsyncFHIRClient], Awaitable[T]], tool: 
         raise OperationOutcome(FHIR_UNAUTHORIZED_MESSAGE, code="login") from None
     except FhirTokenUnavailable:
         raise OperationOutcome(FHIR_SIGN_IN_UNAVAILABLE_MESSAGE, code="transient") from None
+    await ensure_still_allowed()
     try:
         return await operation(client)
     except AuthorizationError:
@@ -227,16 +234,18 @@ async def call_fhir(operation: Callable[[AsyncFHIRClient], Awaitable[T]], tool: 
         logger.info("The FHIR server rejected the agent's token; retrying once with a fresh one.")
     except ForbiddenError:
         raise OperationOutcome(FHIR_FORBIDDEN_MESSAGE, code="forbidden") from None
-    if tool and not await tool_still_allowed(tool):
-        # The retry is a new request: it needs the grant to still be there.
-        raise OperationOutcome(FHIR_TOOL_REMOVED_MESSAGE.format(tool=tool), code="forbidden")
     try:
         client, _ = await get_fhir_client_and_token()
-        return await operation(client)
-    except (AuthorizationError, BackendAuthError):
+    except BackendAuthError:
         raise OperationOutcome(FHIR_UNAUTHORIZED_MESSAGE, code="login") from None
     except FhirTokenUnavailable:
         raise OperationOutcome(FHIR_SIGN_IN_UNAVAILABLE_MESSAGE, code="transient") from None
+    # The retry is a new request: it needs the grant to still be there.
+    await ensure_still_allowed()
+    try:
+        return await operation(client)
+    except AuthorizationError:
+        raise OperationOutcome(FHIR_UNAUTHORIZED_MESSAGE, code="login") from None
     except ForbiddenError:
         raise OperationOutcome(FHIR_FORBIDDEN_MESSAGE, code="forbidden") from None
 

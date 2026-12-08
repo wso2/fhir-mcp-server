@@ -49,6 +49,7 @@ to their account with the tools each may use, and revoke them.
 import html
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -334,7 +335,11 @@ class FhirConnect:
         if not record.get("refresh_token"):
             await self._end_session(client_id, sub, record)
             return True
-        await self._sessions.put(key, {**record, "refresh_at": 0}, REFRESH_TOKEN_KEEP_SECONDS)
+        # Expired as well as due: if the refresh then fails for a passing reason, the
+        # rejected token must not be handed out again as still usable.
+        await self._sessions.put(
+            key, {**record, "refresh_at": 0, "expires_at": 0}, REFRESH_TOKEN_KEEP_SECONDS
+        )
         return True
 
     async def matches_token_user(self, sub: str, client_id: str, fhir_user: Any) -> bool:
@@ -836,7 +841,8 @@ class FhirConnect:
         expires_in = tokens.get("expires_in")
         if expires_in is not None:
             try:
-                if float(expires_in) <= 0 or isinstance(expires_in, bool):
+                lifetime = float(expires_in)
+                if isinstance(expires_in, bool) or not math.isfinite(lifetime) or lifetime <= 0:
                     raise ValueError
             except (TypeError, ValueError):
                 raise FhirConnectError("token endpoint returned a malformed expires_in") from None
