@@ -24,6 +24,7 @@ from fhir_mcp_server.utils import (
     extract_bundle_resources,
     trim_resource_capabilities,
     get_operation_outcome_exception,
+    get_operation_outcome_from_error,
     get_operation_outcome_required_error,
     get_operation_outcome,
     get_capability_statement,
@@ -367,3 +368,25 @@ class TestPathParameterValidation:
     async def test_validate_operation_accepts_valid(self, good_op):
         assert await validate_operation(good_op) is None
 
+
+
+class TestGetOperationOutcomeFromError:
+    """Test the get_operation_outcome_from_error function."""
+
+    @pytest.mark.asyncio
+    async def test_returns_the_backend_operation_outcome_as_a_dict(self):
+        outcome = {
+            "resourceType": "OperationOutcome",
+            "issue": [{"severity": "error", "code": "invalid", "diagnostics": "bad type"}],
+        }
+        assert await get_operation_outcome_from_error(outcome) == outcome
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "resource",
+        [None, {}, {"resourceType": "OperationOutcome", "issue": []}, ["not", "a", "dict"]],
+    )
+    async def test_falls_back_to_the_generic_exception_outcome(self, resource):
+        assert await get_operation_outcome_from_error(resource) == (
+            await get_operation_outcome_exception()
+        )

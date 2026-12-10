@@ -27,6 +27,7 @@ from fhir_mcp_server.utils import (
     get_default_headers,
     get_operation_outcome,
     get_operation_outcome_exception,
+    get_operation_outcome_from_error,
     get_operation_outcome_required_error,
     get_capability_statement,
     trim_resource_capabilities,
@@ -333,7 +334,7 @@ def register_mcp_tools(mcp: FastMCP) -> None:
                 f"FHIR server returned an OperationOutcome error while searching the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return await get_operation_outcome_from_error(ex.resource)
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR search operation for resource: '{type}'. Caused by, ",
@@ -440,7 +441,7 @@ def register_mcp_tools(mcp: FastMCP) -> None:
                 f"FHIR server returned an OperationOutcome error while reading the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return await get_operation_outcome_from_error(ex.resource)
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR read operation for resource: '{type}'. Caused by, ",
@@ -550,7 +551,7 @@ def register_mcp_tools(mcp: FastMCP) -> None:
                 f"FHIR server returned an OperationOutcome error while creating the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return await get_operation_outcome_from_error(ex.resource)
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR create operation for resource: '{type}'. Caused by, ",
@@ -660,7 +661,7 @@ def register_mcp_tools(mcp: FastMCP) -> None:
                 f"FHIR server returned an OperationOutcome error while updating the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return await get_operation_outcome_from_error(ex.resource)
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR update operation for resource: '{type}'. Caused by, ",
@@ -759,7 +760,7 @@ def register_mcp_tools(mcp: FastMCP) -> None:
                 f"FHIR server returned an OperationOutcome error while deleting the resource: '{type}', Caused by,",
                 exc_info=ex,
             )
-            return ex.resource["issue"] or await get_operation_outcome_exception()
+            return await get_operation_outcome_from_error(ex.resource)
         except Exception as ex:
             logger.exception(
                 f"An unexpected error occurred during the FHIR delete operation for resource: '{type}'. Caused by, ",

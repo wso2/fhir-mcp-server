@@ -89,6 +89,16 @@ async def get_operation_outcome_exception() -> dict:
     )
 
 
+async def get_operation_outcome_from_error(resource: Any) -> dict:
+    """
+    Return the OperationOutcome a FHIR server sent with an error as a dictionary,
+    or a generic exception outcome when it carries no issues.
+    """
+    if isinstance(resource, dict) and resource.get("issue"):
+        return resource
+    return await get_operation_outcome_exception()
+
+
 async def get_operation_outcome_required_error(element: str = "") -> dict:
     return await get_operation_outcome(
         code="required", diagnostics=f"A required element {element} is missing."
