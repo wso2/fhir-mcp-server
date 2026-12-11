@@ -52,14 +52,18 @@ async def create_async_fhir_client(
 async def extract_bundle_resources(bundle: Dict[str, Any]) -> Dict[str, Any]:
     if bundle and "entry" in bundle and isinstance(bundle["entry"], list):
         logger.debug(f"found {len(bundle['entry'])} entries for type '{type}'")
-        return {
-            "resourceType": "Bundle",
-            "entry": [
-                entry.get("resource")
-                for entry in bundle["entry"]
-                if "resource" in entry
-            ]
-        }
+        # Keep the Bundle's own keys. `link` carries the next-page URL a paged
+        # result such as Patient/{id}/$everything needs, and response_filter
+        # reads `total` and `link` through Bundle.* paths; dropping them left the
+        # caller with only the first page and no way to tell there were more.
+        extracted = {key: value for key, value in bundle.items() if key != "entry"}
+        extracted.setdefault("resourceType", "Bundle")
+        extracted["entry"] = [
+            entry.get("resource")
+            for entry in bundle["entry"]
+            if "resource" in entry
+        ]
+        return extracted
     return bundle
 
 
