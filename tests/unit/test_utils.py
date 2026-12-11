@@ -118,6 +118,31 @@ class TestExtractBundleResources:
         assert result["entry"][1] == {"resourceType": "Patient", "id": "2"}
 
     @pytest.mark.asyncio
+    async def test_extract_bundle_resources_keeps_bundle_metadata(self):
+        """Keep link, total, type and meta so a paged result stays usable (issue #56)."""
+        bundle = {
+            "resourceType": "Bundle",
+            "type": "searchset",
+            "total": 120,
+            "link": [
+                {"relation": "self", "url": "https://fhir.example/Patient?_count=50"},
+                {"relation": "next", "url": "https://fhir.example/Patient?_count=50&_page=2"},
+            ],
+            "meta": {"lastUpdated": "2026-10-20T00:00:00Z"},
+            "entry": [
+                {"resource": {"resourceType": "Patient", "id": "1"}},
+            ],
+        }
+
+        result = await extract_bundle_resources(bundle)
+
+        assert result["total"] == 120
+        assert result["type"] == "searchset"
+        assert result["link"][1]["relation"] == "next"
+        assert result["meta"] == {"lastUpdated": "2026-10-20T00:00:00Z"}
+        assert result["entry"] == [{"resourceType": "Patient", "id": "1"}]
+
+    @pytest.mark.asyncio
     async def test_extract_bundle_resources_empty_bundle(self):
         """Test handling bundle with no entries."""
         bundle = {"resourceType": "Bundle"}
